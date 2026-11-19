@@ -1,0 +1,679 @@
+import AppKit
+import Combine
+import CoreGraphics
+import Foundation
+
+/// The whole app's state: saved displays and routes, live hardware, and a
+/// reconcile loop that makes reality match the saved state whenever anything
+/// changes (route clicked, device plugged in, display edited, app launched).
+@MainActor
+final class Router: ObservableObject {
+
+    // MARK: Published state for the UI
+
+    struct OutputRow: Identifiable, Hashable {
+        let id: UInt64          // persistent device ID
+        let name: String
+        let connected: Bool
+    }
+
+    enum OutputPhase: Equatable {
+        case idle
+        case onAir
+        case offline              // routed, device unplugged
+        case incompatible         // card can't do the display's format
+        case error(String)
+    }
+
+    struct OutputStatus {
+        var phase: OutputPhase = .idle
+        var stats: DLOutputStats?
+        var reference: DLReferenceStatus?
+    }
+
+    struct DisplayStatus {
+        var cgDisplayID: CGDirectDisplayID?
+        var refreshRate: Double?
+        var capturing = false
+        var error: String?
+        var audio: AudioSource = .off     // what's actually being captured
+        var audioError: String?
+    }
+
+    @Published private(set) var state: RouterState
+    @Published private(set) var devices: [DLDevice] = []
+    @Published private(set) var driverInstalled = true
+    @Published private(set) var needsScreenRecordingPermission = false
+    @Published private(set) var outputStatus: [UInt64: OutputStatus] = [:]
+    @Published private(set) var displayStatus: [UUID: DisplayStatus] = [:]
+    /// True between the Mac going to sleep and everything being rebuilt after wake.
+    @Published private(set) var isSuspended = false
+    /// Stop display sleep and the screen saver while anything is on air.
+    @Published var keepAwakeWhileOnAir: Bool {
+        didSet {
+            UserDefaults.standard.set(keepAwakeWhileOnAir, forKey: "keepAwakeWhileOnAir")
+            updateStayAwake()
+        }
+    }
+    @Published private(set) var isKeepingAwake = false
+    @Published var lidClosedBehavior: LidClosedBehavior {
+        didSet {
+            UserDefaults.standard.set(lidClosedBehavior.rawValue, forKey: "lidClosedBehavior")
+            setNeedsReconcile()
+        }
+    }
+    /// No built-in panel or physical monitor is active (lid closed with nothing else attached).
+    @Published private(set) var noPhysicalScreens = false
+
+    /// Stand-in main display used by `.cleanOutputs` while the lid is closed.
+    private var controlDisplay: VirtualDisplay?
+    private var screenCheckStreak = 0
+
+    // Freeze-during-transition
+    @Published private(set) var outputsFrozen = false
+    private let reconfiguration = DisplayReconfigurationObserver()
+    private var lastReconfiguration = Date.distantPast
+    private var frozenSince: Date?
+    private var settleTask: Task<Void, Never>?
+
+    /// Outputs and displays are torn down because the lid is closed in `.pauseAndSleep` mode.
+    private var isLidPaused: Bool { noPhysicalScreens && lidClosedBehavior == .pauseAndSleep }
+
+    // MARK: Live objects
+
+    private var displayRuntimes: [UUID: DisplayRuntime] = [:]
+    private var outputRuntimes: [UInt64: OutputRuntime] = [:]
+    private var displayErrors: [UUID: String] = [:]
+    private var audioErrors: [UUID: String] = [:]
+    private var lastAudioRetry = Date.distantPast
+    private var lastReferenceState: [UInt64: String] = [:]   // for logging lock changes
+    private var outputErrors: [UInt64: String] = [:]
+
+    private var deviceObserver: AnyCancellable?
+    private var powerObservers: [NSObjectProtocol] = []
+    private let stayAwake = StayAwake()
+    private var restartCapturesOnNextPass = false
+    private var resumeTask: Task<Void, Never>?
+    private var statsTimer: Timer?
+    private var reconciling = false
+    private var reconcileAgain = false
+
+    init() {
+        keepAwakeWhileOnAir = UserDefaults.standard.object(forKey: "keepAwakeWhileOnAir") as? Bool ?? true
+        lidClosedBehavior = UserDefaults.standard.string(forKey: "lidClosedBehavior")
+            .flatMap(LidClosedBehavior.init(rawValue:)) ?? .cleanOutputs
+        state = RouterStore.load()
+        if state.displays.isEmpty {
+            state.displays = [DisplayConfig(id: UUID(), name: "DeckLink Out 1",
+                                            format: .hd1080p5994, showsCursor: true)]
+            save()
+        }
+
+        deviceObserver = NotificationCenter.default
+            .publisher(for: .DLDevicesDidChange)   // DLDevicesDidChangeNotification
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.devicesChanged() }
+        DLDeviceManager.shared.start()
+
+        observePower()
+        reconfiguration.onBegin = { [weak self] in
+            MainActor.assumeIsolated { self?.displaysWillReconfigure() }
+        }
+        reconfiguration.onChange = { [weak self] in
+            MainActor.assumeIsolated { self?.displaysDidReconfigure() }
+        }
+
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.publishStatus() }
+        }
+
+        setNeedsReconcile()
+    }
+
+    // MARK: Queries for the UI
+
+    /// Connected outputs sorted by name ("Duo (1)" before "Duo (2)"), then unplugged routed ones.
+    var outputRows: [OutputRow] {
+        let byName: (OutputRow, OutputRow) -> Bool = {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        let rows = devices.map { OutputRow(id: $0.deviceID, name: $0.name, connected: true) }.sorted(by: byName)
+        let connected = Set(rows.map(\.id))
+        let offline = state.routes.keys
+            .filter { !connected.contains($0) }
+            .map { OutputRow(id: $0, name: state.knownOutputs[$0] ?? "Output \($0)", connected: false) }
+            .sorted(by: byName)
+        return rows + offline
+    }
+
+    /// Every format any connected card supports, de-duplicated, plus formats displays already use.
+    var availableFormats: [FormatSpec] {
+        var seen = Set<UInt32>()
+        var formats: [FormatSpec] = []
+        for device in devices {
+            guard let runtime = outputRuntimes[device.deviceID] else { continue }
+            for mode in runtime.output.supportedModes where seen.insert(mode.modeID).inserted {
+                formats.append(FormatSpec(mode))
+            }
+        }
+        for display in state.displays where seen.insert(display.format.modeID).inserted {
+            formats.append(display.format)
+        }
+        return formats
+    }
+
+    var formatGroups: [FormatGroup] { FormatGroup.group(availableFormats) }
+
+    func source(for outputID: UInt64) -> UUID? { state.routes[outputID] }
+
+    /// Whether this output's card can play this display's format (unknown → true for offline outputs).
+    func canRoute(outputID: UInt64, to displayID: UUID) -> Bool {
+        guard let display = state.displays.first(where: { $0.id == displayID }) else { return false }
+        guard let runtime = outputRuntimes[outputID] else { return true }
+        return runtime.cardMode(for: display.format, tenBit: display.tenBit) != nil
+    }
+
+    /// Apps that can be picked as an audio source (regular apps with a Dock icon, except us).
+    var audioSourceApps: [AudioSource] {
+        NSWorkspace.shared.runningApplications
+            .filter { $0.activationPolicy == .regular && $0.bundleIdentifier != Bundle.main.bundleIdentifier }
+            .compactMap { app -> AudioSource? in
+                guard let id = app.bundleIdentifier else { return nil }
+                return .app(bundleID: id, name: app.localizedName ?? id)
+            }
+            .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    }
+
+    var genlockedCount: Int {
+        outputStatus.values.filter { $0.phase == .onAir && ($0.reference?.outputLocked ?? false) }.count
+    }
+
+    var onAirCount: Int {
+        outputStatus.values.filter { $0.phase == .onAir }.count
+    }
+
+    func displayName(_ id: UUID) -> String? {
+        state.displays.first { $0.id == id }?.name
+    }
+
+    // MARK: Edits
+
+    func addDisplay() {
+        let n = state.displays.count + 1
+        var name = "DeckLink Out \(n)"
+        var i = n
+        while state.displays.contains(where: { $0.name == name }) { i += 1; name = "DeckLink Out \(i)" }
+
+        // Prefer 1080p59.94 from a connected card, so it carries the card's exact details.
+        let format = availableFormats.first { $0.modeID == FormatSpec.hd1080p5994.modeID } ?? .hd1080p5994
+        state.displays.append(DisplayConfig(id: UUID(), name: name, format: format, showsCursor: true))
+        commit()
+    }
+
+    func removeDisplay(_ id: UUID) {
+        state.displays.removeAll { $0.id == id }
+        state.routes = state.routes.filter { $0.value != id }
+        commit()
+    }
+
+    func updateDisplay(_ id: UUID, _ change: (inout DisplayConfig) -> Void) {
+        guard let index = state.displays.firstIndex(where: { $0.id == id }) else { return }
+        var config = state.displays[index]
+        change(&config)
+        guard config != state.displays[index] else { return }
+        state.displays[index] = config
+        commit()
+    }
+
+    /// Click on a crosspoint: route it, or clear it if it's already routed.
+    func toggleRoute(outputID: UInt64, displayID: UUID) {
+        if state.routes[outputID] == displayID {
+            state.routes[outputID] = nil
+        } else {
+            state.routes[outputID] = displayID
+        }
+        commit()
+    }
+
+    func setRoute(outputID: UInt64, displayID: UUID?) {
+        guard state.routes[outputID] != displayID else { return }
+        state.routes[outputID] = displayID
+        commit()
+    }
+
+    func forgetOutput(_ outputID: UInt64) {
+        state.routes[outputID] = nil
+        state.knownOutputs[outputID] = nil
+        commit()
+    }
+
+    private func commit() {
+        save()
+        setNeedsReconcile()
+    }
+
+    private func save() { RouterStore.save(state) }
+
+    // MARK: Devices
+
+    private func devicesChanged() {
+        let manager = DLDeviceManager.shared
+        devices = manager.devices
+        driverInstalled = manager.driverInstalled
+        for device in devices where state.knownOutputs[device.deviceID] != device.name {
+            state.knownOutputs[device.deviceID] = device.name
+        }
+        save()
+        setNeedsReconcile()
+    }
+
+    private func logReferenceChange(row: OutputRow, reference: DLReferenceStatus, onAir: Bool) {
+        guard reference.hasReferenceInput else { return }
+        let signal = reference.signalName ?? "?"
+        let state: String
+        if !reference.signalPresent {
+            state = "no reference"
+        } else if !onAir {
+            state = "reference \(signal) present"
+        } else {
+            state = reference.outputLocked ? "genlocked to \(signal)" : "NOT locked to \(signal)"
+        }
+        if lastReferenceState[row.id] != state {
+            lastReferenceState[row.id] = state
+            print("Reference: \(row.name): \(state)")
+        }
+    }
+
+    // MARK: Sleep / wake
+
+    private func observePower() {
+        let center = NSWorkspace.shared.notificationCenter
+        func on(_ name: Notification.Name, _ handler: @escaping @MainActor (Router) -> Void) {
+            powerObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    if let self { handler(self) }
+                }
+            })
+        }
+        on(NSWorkspace.willSleepNotification) { $0.suspendForSleep() }
+        on(NSWorkspace.didWakeNotification) { $0.resumeAfterWake(delay: 2.5) }
+        // Displays slept/woke without the Mac sleeping (e.g. keep-awake turned off).
+        // ScreenCaptureKit streams often die across this, so restart them.
+        on(NSWorkspace.screensDidWakeNotification) { router in
+            router.restartCapturesOnNextPass = true
+            router.setNeedsReconcile()
+        }
+    }
+
+    /// Stop every output and capture cleanly before sleep. Displays and routes stay as they are.
+    private func suspendForSleep() {
+        print("Router: Mac going to sleep, pausing outputs")
+        resumeTask?.cancel()
+        isSuspended = true
+        setNeedsReconcile()
+    }
+
+    /// After wake, give Thunderbolt devices a moment to re-enumerate, then rebuild everything.
+    private func resumeAfterWake(delay: TimeInterval) {
+        resumeTask?.cancel()
+        resumeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            print("Router: Mac woke, rebuilding outputs")
+            self.isSuspended = false
+            self.restartCapturesOnNextPass = true
+            self.setNeedsReconcile()
+        }
+    }
+
+    // MARK: Display changes (freeze while macOS rearranges screens)
+
+    /// macOS is about to change the display setup. Hold every output on its last
+    /// frame before anything moves, so the menu bar never flashes onto an output.
+    private func displaysWillReconfigure() {
+        lastReconfiguration = Date()
+        if onAirCount > 0, !outputsFrozen {
+            FrameFanout.freeze.set(true)
+            outputsFrozen = true
+            frozenSince = Date()
+            print("Router: display change, holding outputs")
+        }
+        scheduleSettle()
+    }
+
+    private func displaysDidReconfigure() {
+        lastReconfiguration = Date()
+        scheduleSettle()
+    }
+
+    /// Once macOS has finished, react right away (no polling delay), then release the
+    /// hold when our own follow-up work is done and the main display is where it belongs.
+    private func scheduleSettle() {
+        settleTask?.cancel()
+        settleTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard let self, !Task.isCancelled else { return }
+            self.checkPhysicalScreens(immediate: true)
+
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline, !self.isSettled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                if Task.isCancelled { return }
+            }
+            // A couple of frames for the newly arranged displays to redraw.
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if Task.isCancelled { return }
+            self.releaseHold()
+        }
+    }
+
+    private var isSettled: Bool {
+        guard !reconciling, !reconcileAgain,
+              Date().timeIntervalSince(lastReconfiguration) > 0.3 else { return false }
+        if noPhysicalScreens, lidClosedBehavior == .cleanOutputs {
+            guard let control = controlDisplay else { return false }
+            return CGMainDisplayID() == control.displayID
+        }
+        return true
+    }
+
+    private func releaseHold() {
+        guard outputsFrozen else { return }
+        FrameFanout.freeze.set(false)
+        outputsFrozen = false
+        let held = frozenSince.map { Date().timeIntervalSince($0) } ?? 0
+        frozenSince = nil
+        print(String(format: "Router: outputs live again (held %.2f s)", held))
+    }
+
+    /// Polled twice a second as a backup; also called right after a display change.
+    /// The poll needs two readings in a row, because the display list can be briefly
+    /// empty mid-change.
+    private func checkPhysicalScreens(immediate: Bool = false) {
+        let none = VirtualDisplay.physicalDisplays().isEmpty
+        guard none != noPhysicalScreens else { screenCheckStreak = 0; return }
+        if !immediate {
+            screenCheckStreak += 1
+            guard screenCheckStreak >= 2 else { return }
+        }
+        screenCheckStreak = 0
+        noPhysicalScreens = none
+        print(none ? "Router: no physical screens (lid closed)" : "Router: physical screen is back")
+        setNeedsReconcile()
+    }
+
+    /// Creates/removes the control display and keeps the main display off the outputs.
+    private func updateLidHandling() async {
+        let wantsControl = noPhysicalScreens && lidClosedBehavior == .cleanOutputs
+        if wantsControl, controlDisplay == nil {
+            do {
+                controlDisplay = try VirtualDisplay(name: "DeckLink Display Control",
+                                                    width: 1920, height: 1080, refreshRate: 60,
+                                                    productID: 0xC047_0001, serialNumber: 1)
+                try? await Task.sleep(nanoseconds: 500_000_000)   // let macOS finish adding it
+            } catch {
+                print("Router: couldn't create control display: \(error.localizedDescription)")
+            }
+        } else if !wantsControl, let control = controlDisplay {
+            let id = control.displayID
+            controlDisplay = nil
+            await VirtualDisplay.waitUntilOffline(id)
+            // Lid open again: put the main display back on a real screen.
+            if let physical = VirtualDisplay.physicalDisplays().first(where: { CGDisplayIsBuiltin($0) != 0 })
+                ?? VirtualDisplay.physicalDisplays().first {
+                VirtualDisplay.makeMain(physical)
+            }
+        }
+        if wantsControl, let control = controlDisplay {
+            VirtualDisplay.makeMain(control.displayID)
+        }
+    }
+
+    private func updateStayAwake() {
+        stayAwake.set(keepAwakeWhileOnAir && onAirCount > 0 && !isSuspended && !isLidPaused)
+        if isKeepingAwake != stayAwake.isActive { isKeepingAwake = stayAwake.isActive }
+    }
+
+    // MARK: Reconcile
+
+    func setNeedsReconcile() {
+        if reconciling { reconcileAgain = true; return }
+        reconciling = true
+        Task {
+            repeat {
+                reconcileAgain = false
+                await reconcileOnce()
+            } while reconcileAgain
+            reconciling = false
+        }
+    }
+
+    private func reconcileOnce() async {
+        // 1. Outputs: open newly connected devices, drop unplugged ones.
+        let connectedIDs = Set(devices.map(\.deviceID))
+        for (id, runtime) in outputRuntimes where !connectedIDs.contains(id) {
+            runtime.stop()
+            outputRuntimes[id] = nil
+        }
+        for device in devices where outputRuntimes[device.deviceID] == nil {
+            do {
+                outputRuntimes[device.deviceID] = try OutputRuntime(device: device)
+                outputErrors[device.deviceID] = nil
+            } catch {
+                outputErrors[device.deviceID] = error.localizedDescription
+            }
+        }
+
+        // 2. Displays. Deleted or renamed ones are destroyed first, and we wait for
+        //    macOS to drop them before creating replacements: a renamed display keeps
+        //    its identity, and two displays with the same identity online at once
+        //    get their pictures crossed. Format changes are applied in place.
+        let configs = Dictionary(uniqueKeysWithValues: state.displays.map { ($0.id, $0) })
+        let doomed = displayRuntimes.compactMap { (id, runtime) -> UUID? in
+            guard let config = configs[id], !isLidPaused else { return id }
+            return runtime.needsRebuild(for: config) ? id : nil
+        }
+        var goneIDs: [CGDirectDisplayID] = []
+        for id in doomed {
+            if let cgID = await destroyDisplay(id) { goneIDs.append(cgID) }
+        }
+        for cgID in goneIDs { await VirtualDisplay.waitUntilOffline(cgID) }
+
+        for (id, runtime) in displayRuntimes {
+            guard let config = configs[id] else { continue }
+            runtime.updateSettings(from: config)
+            guard config.format != runtime.config.format else { continue }
+            for output in outputRuntimes.values where output.source === runtime { output.stop() }
+            do {
+                try await runtime.applyFormat(config.format)
+                displayErrors[id] = nil
+            } catch {
+                displayErrors[id] = error.localizedDescription
+            }
+        }
+
+        for config in state.displays where displayRuntimes[config.id] == nil && !isLidPaused {
+            do {
+                let runtime = try DisplayRuntime(config: config)
+                runtime.onCaptureStopped = { [weak self] message in
+                    if message.hasPrefix("Audio:") {
+                        self?.audioErrors[config.id] = message
+                    } else {
+                        self?.displayErrors[config.id] = "Capture stopped: \(message)"
+                    }
+                    self?.setNeedsReconcile()
+                }
+                displayRuntimes[config.id] = runtime
+                displayErrors[config.id] = nil
+            } catch {
+                displayErrors[config.id] = error.localizedDescription
+            }
+        }
+
+        await updateLidHandling()
+
+        // 3. Crosspoints: each output plays its routed display, or stops.
+        for (id, output) in outputRuntimes {
+            guard !isSuspended,
+                  let displayID = state.routes[id],
+                  let display = displayRuntimes[displayID],
+                  let mode = output.cardMode(for: display.config.format, tenBit: display.config.tenBit)
+            else {
+                output.stop()
+                outputErrors[id] = nil
+                continue
+            }
+            let audio = display.config.audio.isEnabled
+            let tenBit = display.config.tenBit
+            output.output.audioDelayMs = Int32(display.config.audioDelayMs)   // live, no restart
+            if output.isPlaying(display, modeID: mode.modeID, audio: audio, tenBit: tenBit) { continue }
+            do {
+                try output.play(display, mode: mode, audio: audio, tenBit: tenBit)
+                outputErrors[id] = nil
+            } catch {
+                output.stop()
+                outputErrors[id] = error.localizedDescription
+            }
+        }
+
+        // 4. Capture: only for displays that feed something.
+        if restartCapturesOnNextPass {
+            restartCapturesOnNextPass = false
+            for display in displayRuntimes.values {
+                await display.stopCapture()
+                await display.stopAudio()
+            }
+        }
+        for (id, display) in displayRuntimes {
+            let showsCursor = configs[id]?.showsCursor ?? true
+            if display.fanout.isEmpty {
+                await display.stopCapture()
+                await display.stopAudio()
+                audioErrors[id] = nil
+                continue
+            }
+            guard ensureScreenRecordingPermission() else { continue }
+            do {
+                try await display.startCapture(showsCursor: showsCursor, tenBit: configs[id]?.tenBit ?? false)
+                if displayErrors[id]?.hasPrefix("Capture") == true { displayErrors[id] = nil }
+            } catch {
+                displayErrors[id] = "Capture failed: \(error.localizedDescription)"
+            }
+
+            // Audio runs in its own stream; a failure here never affects the picture.
+            let audioSource = configs[id]?.audio ?? .off
+            do {
+                try await display.startAudio(audioSource)
+                audioErrors[id] = nil
+            } catch {
+                await display.stopAudio()
+                audioErrors[id] = "Audio: \(error.localizedDescription)"
+            }
+        }
+
+        publishStatus()
+    }
+
+    /// Stops everything fed by a display and releases it. Returns its CG display ID so
+    /// the caller can wait for macOS to finish removing it. The runtime is released when
+    /// this returns (nothing else holds it strongly).
+    private func destroyDisplay(_ id: UUID) async -> CGDirectDisplayID? {
+        guard let runtime = displayRuntimes.removeValue(forKey: id) else { return nil }
+        for output in outputRuntimes.values where output.source === runtime { output.stop() }
+        await runtime.stopCapture()
+        await runtime.stopAudio()
+        audioErrors[id] = nil
+        return runtime.display.displayID
+    }
+
+    private var askedForPermission = false
+
+    private func ensureScreenRecordingPermission() -> Bool {
+        if CGPreflightScreenCaptureAccess() {
+            needsScreenRecordingPermission = false
+            return true
+        }
+        if !askedForPermission {
+            askedForPermission = true
+            CGRequestScreenCaptureAccess()
+        }
+        needsScreenRecordingPermission = true
+        return false
+    }
+
+    // MARK: Status
+
+    private func publishStatus() {
+        checkPhysicalScreens()
+        // Failsafe: never hold outputs for more than 5 seconds.
+        if let since = frozenSince, Date().timeIntervalSince(since) > 5 {
+            print("Router: hold timed out")
+            releaseHold()
+        }
+        var stalled = false
+        var outputs: [UInt64: OutputStatus] = [:]
+        for row in outputRows {
+            var status = OutputStatus()
+            let routed = state.routes[row.id]
+            if !row.connected {
+                status.phase = routed != nil ? .offline : .idle
+            } else if let error = outputErrors[row.id] {
+                status.phase = .error(error)
+            } else if let routed, !canRoute(outputID: row.id, to: routed) {
+                status.phase = .incompatible
+            } else if let runtime = outputRuntimes[row.id], runtime.output.isRunning {
+                let stats = runtime.output.currentStats
+                status.phase = .onAir
+                status.stats = stats
+                if runtime.isStalled(stats) {
+                    // Playback stopped advancing. Restart this output; reconcile brings it back.
+                    print("Router: \(row.name) stalled, restarting it")
+                    runtime.stop()
+                    stalled = true
+                } else if let reason = runtime.unhealthyReason(stats) {
+                    // Late/dropped frames climbing steadily. A restart has cleared this before.
+                    print("Router: \(row.name) unhealthy (\(reason)), restarting it")
+                    runtime.stop()
+                    stalled = true
+                }
+            }
+            if row.connected, let runtime = outputRuntimes[row.id] {
+                let reference = runtime.output.currentReference
+                status.reference = reference
+                logReferenceChange(row: row, reference: reference, onAir: status.phase == .onAir)
+            }
+            outputs[row.id] = status
+        }
+        outputStatus = outputs
+
+        var displays: [UUID: DisplayStatus] = [:]
+        for config in state.displays {
+            var status = DisplayStatus()
+            if let runtime = displayRuntimes[config.id] {
+                status.cgDisplayID = runtime.display.displayID
+                status.refreshRate = runtime.display.refreshRate
+                status.capturing = runtime.isCapturing
+                status.audio = runtime.isCapturingAudio ? runtime.runningAudio : .off
+            }
+            status.error = displayErrors[config.id]
+            status.audioError = audioErrors[config.id]
+            displays[config.id] = status
+        }
+        displayStatus = displays
+
+        updateStayAwake()
+        if stalled { setNeedsReconcile() }
+
+        // Audio from an app that wasn't running yet: try again every 5 seconds.
+        if !audioErrors.isEmpty, Date().timeIntervalSince(lastAudioRetry) > 5 {
+            lastAudioRetry = Date()
+            setNeedsReconcile()
+        }
+
+        // Keep polling permission until granted, then pick up waiting routes.
+        if needsScreenRecordingPermission, CGPreflightScreenCaptureAccess() {
+            needsScreenRecordingPermission = false
+            setNeedsReconcile()
+        }
+    }
+}

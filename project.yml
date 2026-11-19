@@ -1,0 +1,57 @@
+name: DeckLinkDisplay
+options:
+  bundleIdPrefix: com.jo
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+targets:
+  DeckLinkDisplay:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+    info:
+      path: Sources/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: DeckLink Display
+        CFBundleShortVersionString: "0.3.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "14.0"
+        NSHumanReadableCopyright: ""
+        # Menu-bar app: no Dock icon. The router window opens at launch and from the menu.
+        LSUIElement: true
+    entitlements:
+      path: Sources/Resources/DeckLinkDisplay.entitlements
+      properties:
+        # CGVirtualDisplay and the DeckLink driver both need to run unsandboxed.
+        com.apple.security.app-sandbox: false
+        # The DeckLink dispatch code loads Blackmagic's DeckLinkAPI.framework at runtime.
+        # Needed once hardened runtime is switched on (for notarized builds).
+        com.apple.security.cs.disable-library-validation: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jo.DeckLinkDisplay
+        PRODUCT_NAME: DeckLinkDisplay
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Bridge/DeckLinkDisplay-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/ThirdParty/DeckLinkSDK/include
+        CLANG_CXX_LANGUAGE_STANDARD: c++17
+        CLANG_ENABLE_OBJC_ARC: YES
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Automatic
+        # Filled in by ./regen.sh from your existing project (or the .team file),
+        # so regenerating never loses your signing team.
+        DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+    dependencies:
+      - sdk: ScreenCaptureKit.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreGraphics.framework
+      - sdk: Accelerate.framework
+      - sdk: ServiceManagement.framework
+      - sdk: Metal.framework
