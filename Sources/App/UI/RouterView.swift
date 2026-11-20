@@ -96,6 +96,17 @@ struct RouterView: View {
         .toggleStyle(.checkbox)
     }
 
+    private var versionText: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "v\(version) (\(build))" + (isInstalledCopy ? "" : " · development build")
+    }
+
+    private var isInstalledCopy: Bool {
+        Bundle.main.bundlePath.hasPrefix("/Applications/")
+    }
+
     private var headerStatus: String {
         if router.isSuspended { return "Paused for sleep" }
         if router.outputsFrozen { return "Holding outputs while displays change…" }
@@ -136,6 +147,11 @@ struct RouterView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
+            Text(versionText)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(isInstalledCopy ? Color.secondary : Theme.warning)
+                .help(isInstalledCopy ? "Installed in Applications"
+                                      : "Running from a build folder. Install with ./release.sh so Launch at Login stays reliable.")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)

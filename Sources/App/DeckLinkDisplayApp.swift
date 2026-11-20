@@ -21,7 +21,9 @@ struct DeckLinkDisplayApp: App {
                 .environmentObject(router)
                 .environmentObject(loginItem)
         } label: {
-            Image(systemName: router.onAirCount > 0 ? "display.2" : "display")
+            // 3×3 router grid: outlines when idle, crosspoints filled when anything is on air.
+            Image(router.onAirCount > 0 ? "MenuBarOnAir" : "MenuBarIdle")
+                .renderingMode(.template)
         }
     }
 }

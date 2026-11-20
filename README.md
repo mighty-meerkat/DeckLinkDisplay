@@ -17,6 +17,10 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
 - Hot-plug. Routes to an unplugged device are kept and resume when it comes back.
 - Displays and routes are saved and rebuilt on launch.
 - Menu-bar app (no Dock icon) with quick routing per output, plus Launch at Login.
+- Embedded audio per display: off (default), all Mac audio, or one app. 48 kHz stereo on every output the display feeds, kept about 50 ms behind the picture plus an adjustable per-display audio delay. It's captured separately from the picture, so audio problems never affect video.
+- Optional 10-bit output per display: a GPU (Metal) shader converts each frame to 10-bit YUV (v210), with Rec.709/601 and field weave. Capture is 10-bit where macOS provides it.
+- Genlock status per output: a REF badge (genlocked / reference present but not locked / no reference), the detected reference format, and a "genlocked" count in the header.
+- Sleep-safe. While anything is on air, the Mac's displays won't idle-sleep and the screen saver won't start (this can be turned off). Outputs pause cleanly on sleep and rebuild after wake. Late frames resync to the card's clock, and an output that stops advancing for 2 seconds restarts itself.
 
 ## Setup
 
@@ -33,7 +37,7 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
    Use `./regen.sh` rather than plain `xcodegen generate`. It keeps your signing team (saved in `.team`).
 4. In Xcode → target → *Signing & Capabilities*, choose your **Team**.
    Without a team, macOS forgets the Screen Recording permission on every build.
-5. Run. Pick a device and format, then click **Create Display & Start**.
+5. Run from Xcode while developing. To install a proper copy in Applications (what Launch at Login should point to), run `./release.sh`.
    The first time, macOS asks for **Screen Recording** permission. Grant it, then quit and reopen the app.
 
 ## What to check in testing
@@ -58,7 +62,7 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
 ## Roadmap
 
 - **Next:** multiple displays and a routing matrix (display ↔ output), saved routes, and a menu-bar agent that starts at login.
-- **Later:** a Metal shader for 10-bit YUV (v210), a title-safe overlay on the Mac side only, a Rec.709 ICC profile for the virtual display, and genlock/reference status.
+- **Later:** a title-safe overlay on the Mac side only, key and fill, and a per-display audio delay.
 
 ## Files
 
@@ -69,7 +73,10 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
 | `Sources/App/Engine/VirtualDisplay.swift` | Creates and removes a display, with stable IDs so macOS remembers its arrangement |
 | `Sources/App/Engine/DisplayCapture.swift` | ScreenCaptureKit stream of one display |
 | `Sources/App/Engine/LoginItem.swift` | Launch at Login |
+| `Sources/App/Engine/StayAwake.swift` | Blocks display sleep while on air |
 | `Sources/App/Model/` | Format and saved-state types |
 | `Sources/App/UI/` | Router window, matrix, display cards, menu-bar menu |
 | `Sources/Bridge/DLOutput.h/.mm` | DeckLink discovery, modes, scheduled playback, field weave, RGB→YUV |
+| `Sources/Resources/Assets.xcassets` | App icon and menu-bar icons |
+| `release.sh` | Builds Release and installs it in /Applications |
 | `Sources/Bridge/CGVirtualDisplay.h` | Declarations for macOS's virtual display classes |
