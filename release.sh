@@ -11,7 +11,9 @@ INSTALLED="/Applications/$APP_NAME.app"
 ./regen.sh
 
 echo "Building Release…"
-rm -rf "$BUILT"
+# Always build from scratch: ./regen.sh rewrites the entitlements file, and Xcode
+# refuses to reuse an earlier build when that file has a newer timestamp.
+rm -rf build
 xcodebuild -project "$APP_NAME.xcodeproj" -target "$APP_NAME" -configuration Release \
   SYMROOT="$PWD/build" -allowProvisioningUpdates -quiet build
 

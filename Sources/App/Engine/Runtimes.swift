@@ -104,6 +104,7 @@ final class DisplayRuntime {
         config.audio = newConfig.audio
         config.tenBit = newConfig.tenBit
         config.audioDelayMs = newConfig.audioDelayMs
+        config.cleanup = newConfig.cleanup
     }
 
     var isCapturingAudio: Bool { audioCapture != nil }
@@ -139,8 +140,12 @@ final class DisplayRuntime {
         await audioCapture.stop()
     }
 
-    func startCapture(showsCursor: Bool, tenBit: Bool) async throws {
-        if capture != nil, captureShowsCursor == showsCursor, captureTenBit == tenBit { return }
+    func startCapture(showsCursor: Bool, tenBit: Bool, cleanup: OutputCleanup) async throws {
+        if let capture, captureShowsCursor == showsCursor, captureTenBit == tenBit {
+            // Same stream; cleanup changes apply live, no restart.
+            await capture.applyCleanup(cleanup)
+            return
+        }
         await stopCapture()
 
         let capture = DisplayCapture()
@@ -161,12 +166,19 @@ final class DisplayRuntime {
                                 height: config.format.height,
                                 frameDuration: config.format.captureInterval,
                                 showsCursor: showsCursor,
-                                tenBit: tenBit) { pixelBuffer in
+                                tenBit: tenBit,
+                                cleanup: cleanup) { pixelBuffer in
             fanout.submit(pixelBuffer)
         }
         self.capture = capture
         captureShowsCursor = showsCursor
         captureTenBit = tenBit
+    }
+
+    /// Re-check which system windows to leave out (new menu-bar icons, launched apps…).
+    func refreshCleanup() async {
+        guard let capture, config.cleanup.isActive else { return }
+        await capture.applyCleanup(config.cleanup)
     }
 
     func stopCapture() async {

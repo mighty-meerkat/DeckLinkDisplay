@@ -76,6 +76,28 @@ final class Router: ObservableObject {
     private var frozenSince: Date?
     private var settleTask: Task<Void, Never>?
 
+    // Clean output: re-check hidden system windows when apps launch/quit or displays
+    // change, plus a slow 5 s backup check.
+    private var cleanupTask: Task<Void, Never>?
+    private var cleanupTick = 0
+
+    /// macOS "Displays have separate Spaces". When on, every display gets its own menu
+    /// bar and the Dock can move to any display, so they can briefly reach an output.
+    @Published private(set) var separateSpacesOn = Router.readSeparateSpaces()
+
+    static func readSeparateSpaces() -> Bool {
+        let domain = "com.apple.spaces" as CFString
+        CFPreferencesAppSynchronize(domain)
+        // "spans-displays" = true means separate Spaces is OFF. Missing = macOS default (on).
+        let spans = CFPreferencesCopyAppValue("spans-displays" as CFString, domain) as? Bool ?? false
+        return !spans
+    }
+
+    /// Whether any display is trying to hide the menu bar or Dock.
+    var hidesMenuBarOrDock: Bool {
+        state.displays.contains { $0.cleanup.hideMenuBar || $0.cleanup.hideDock }
+    }
+
     /// Outputs and displays are torn down because the lid is closed in `.pauseAndSleep` mode.
     private var isLidPaused: Bool { noPhysicalScreens && lidClosedBehavior == .pauseAndSleep }
 
@@ -303,6 +325,12 @@ final class Router: ObservableObject {
             router.restartCapturesOnNextPass = true
             router.setNeedsReconcile()
         }
+        // New apps bring new menu-bar icons (and, with notifications hidden, need adding to the capture).
+        on(NSWorkspace.didLaunchApplicationNotification) { $0.scheduleCleanupRefresh() }
+        // Switching apps is the most common cause of a new menu-bar window: react fast.
+        on(NSWorkspace.didActivateApplicationNotification) { $0.scheduleCleanupRefresh(after: 0.05) }
+        on(NSWorkspace.didTerminateApplicationNotification) { $0.scheduleCleanupRefresh() }
+        on(NSWorkspace.activeSpaceDidChangeNotification) { $0.scheduleCleanupRefresh() }
     }
 
     /// Stop every output and capture cleanly before sleep. Displays and routes stay as they are.
@@ -344,6 +372,24 @@ final class Router: ObservableObject {
     private func displaysDidReconfigure() {
         lastReconfiguration = Date()
         scheduleSettle()
+        scheduleCleanupRefresh()
+    }
+
+    /// Batches bursts of events (an app launching fires several) into one check, then
+    /// checks once more shortly after, because macOS often builds the new menu bar or
+    /// Dock window a moment after the event that caused it.
+    private func scheduleCleanupRefresh(after delay: TimeInterval = 0.1) {
+        guard state.displays.contains(where: { $0.cleanup.isActive }) else { return }
+        cleanupTask?.cancel()
+        cleanupTask = Task { [weak self] in
+            for wait in [delay, 0.4] {
+                try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                guard let self, !Task.isCancelled else { return }
+                for display in self.displayRuntimes.values {
+                    await display.refreshCleanup()
+                }
+            }
+        }
     }
 
     /// Once macOS has finished, react right away (no polling delay), then release the
@@ -554,7 +600,9 @@ final class Router: ObservableObject {
             }
             guard ensureScreenRecordingPermission() else { continue }
             do {
-                try await display.startCapture(showsCursor: showsCursor, tenBit: configs[id]?.tenBit ?? false)
+                try await display.startCapture(showsCursor: showsCursor,
+                                               tenBit: configs[id]?.tenBit ?? false,
+                                               cleanup: configs[id]?.cleanup ?? OutputCleanup())
                 if displayErrors[id]?.hasPrefix("Capture") == true { displayErrors[id] = nil }
             } catch {
                 displayErrors[id] = "Capture failed: \(error.localizedDescription)"
@@ -605,6 +653,17 @@ final class Router: ObservableObject {
 
     private func publishStatus() {
         checkPhysicalScreens()
+        // Clean output backup check, in case something appeared without an event:
+        // every 2 s while the menu bar or Dock is being hidden, else every 5 s.
+        // Also re-reads the separate-Spaces setting.
+        cleanupTick += 1
+        if cleanupTick >= (hidesMenuBarOrDock ? 4 : 10) {
+            cleanupTick = 0
+            scheduleCleanupRefresh(after: 0)
+            let spaces = Router.readSeparateSpaces()
+            if spaces != separateSpacesOn { separateSpacesOn = spaces }
+        }
+
         // Failsafe: never hold outputs for more than 5 seconds.
         if let since = frozenSince, Date().timeIntervalSince(since) > 5 {
             print("Router: hold timed out")

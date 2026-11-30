@@ -26,6 +26,16 @@ enum AudioSource: Codable, Hashable {
     }
 }
 
+/// What to leave out of a display's output. The Mac still shows all of it.
+struct OutputCleanup: Codable, Hashable {
+    var hideMenuBar = false        // menu bar, its icons, and menus opened from it
+    var hideDock = false
+    var hideNotifications = false  // banners, alerts and desktop widgets (Notification Center)
+    var blackBackground = false    // wallpaper and desktop icons → pure black
+
+    var isActive: Bool { hideMenuBar || hideDock || hideNotifications || blackBackground }
+}
+
 /// One virtual display the user has set up.
 struct DisplayConfig: Codable, Identifiable, Hashable {
     var id: UUID
@@ -37,6 +47,8 @@ struct DisplayConfig: Codable, Identifiable, Hashable {
     var tenBit: Bool = false
     /// Extra audio delay (ms) for lining sound up with picture.
     var audioDelayMs: Int = 0
+    /// System UI to keep off the output.
+    var cleanup = OutputCleanup()
 
     init(id: UUID, name: String, format: FormatSpec, showsCursor: Bool,
          audio: AudioSource = .off, tenBit: Bool = false, audioDelayMs: Int = 0) {
@@ -50,7 +62,7 @@ struct DisplayConfig: Codable, Identifiable, Hashable {
     }
 
     // Saves from before audio existed have no "audio" key; read them as audio off.
-    private enum CodingKeys: String, CodingKey { case id, name, format, showsCursor, audio, tenBit, audioDelayMs }
+    private enum CodingKeys: String, CodingKey { case id, name, format, showsCursor, audio, tenBit, audioDelayMs, cleanup }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -61,6 +73,7 @@ struct DisplayConfig: Codable, Identifiable, Hashable {
         audio = (try? c.decodeIfPresent(AudioSource.self, forKey: .audio)) ?? AudioSource.off
         tenBit = (try? c.decodeIfPresent(Bool.self, forKey: .tenBit)) ?? false
         audioDelayMs = (try? c.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
+        cleanup = (try? c.decodeIfPresent(OutputCleanup.self, forKey: .cleanup)) ?? OutputCleanup()
     }
 
     /// Stable IDs handed to macOS so it remembers this display's arrangement,

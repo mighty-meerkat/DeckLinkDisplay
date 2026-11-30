@@ -67,6 +67,11 @@ struct RouterView: View {
 
     private var settings: some View {
         VStack(alignment: .leading, spacing: 14) {
+            if router.separateSpacesOn {
+                separateSpacesNotice
+                Divider()
+            }
+
             VStack(alignment: .leading, spacing: 6) {
                 Text("When the lid is closed")
                     .font(.headline)
@@ -94,6 +99,30 @@ struct RouterView: View {
             }
         }
         .toggleStyle(.checkbox)
+    }
+
+    private var separateSpacesNotice: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "rectangle.split.3x1")
+                .foregroundStyle(router.hidesMenuBarOrDock ? Theme.warning : Color.secondary)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("“Displays have separate Spaces” is on")
+                    .font(.headline)
+                Text("Every display gets its own menu bar, and the Dock follows the mouse to any display. Hiding them from outputs works, but they can flash on for a moment when macOS redraws them. To keep them off outputs completely, turn this off in Desktop & Dock (under Mission Control), then log out and back in. With it off, avoid the green full-screen button on other displays: it blanks the rest while it's full screen.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Open Desktop & Dock Settings") {
+                    let urls = ["x-apple.systempreferences:com.apple.Desktop-Settings.extension",
+                                "x-apple.systempreferences:com.apple.preference.dock"]
+                    for string in urls {
+                        if let url = URL(string: string), NSWorkspace.shared.open(url) { break }
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
     }
 
     private var versionText: String {

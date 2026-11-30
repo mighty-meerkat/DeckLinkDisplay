@@ -20,6 +20,9 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let queue = DispatchQueue(label: "DeckLinkDisplay.capture", qos: .userInteractive)
     private var handler: ((CVPixelBuffer) -> Void)?
+    private var displayID: CGDirectDisplayID = 0
+    private var cleanup = OutputCleanup()
+    private var filterSignature = ""
 
     /// Called (on the capture queue) if macOS stops the stream on its own.
     var onUnexpectedStop: ((Error) -> Void)?
@@ -30,11 +33,16 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                frameDuration: CMTime,
                showsCursor: Bool,
                tenBit: Bool = false,
+               cleanup: OutputCleanup = OutputCleanup(),
                handler: @escaping (CVPixelBuffer) -> Void) async throws {
         self.handler = handler
+        self.displayID = displayID
+        self.cleanup = cleanup
 
-        let display = try await Self.waitForDisplay(displayID)
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let (display, content) = try await Self.waitForDisplay(displayID)
+        let built = CleanupFilter.make(display: display, content: content, cleanup: cleanup)
+        let filter = built.filter
+        filterSignature = built.signature
 
         let config = SCStreamConfiguration()
         // Output raster. For SD this differs from the (square-pixel) display, and
@@ -56,6 +64,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             try await stream.startCapture()
             self.stream = stream
+            if cleanup.isActive { print("Capture: display \(displayID) cleanup on (\(built.summary))") }
         } catch let error where tenBit {
             print("Capture: 10-bit capture failed (\(error.localizedDescription)); using 8-bit capture")
             config.pixelFormat = kCVPixelFormatType_32BGRA
@@ -73,12 +82,32 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         handler = nil
     }
 
+    /// Re-checks which system windows to leave out and updates the live stream if
+    /// that changed. No restart: the output doesn't blink. A few ms of CPU when
+    /// nothing changed (one window-list query), so it's cheap to call often.
+    func applyCleanup(_ newCleanup: OutputCleanup) async {
+        guard let stream else { return }
+        guard newCleanup.isActive || cleanup.isActive else { return }   // nothing to hide, nothing hidden
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let display = content.displays.first(where: { $0.displayID == displayID }) else { return }
+            let built = CleanupFilter.make(display: display, content: content, cleanup: newCleanup)
+            cleanup = newCleanup
+            guard built.signature != filterSignature else { return }
+            try await stream.updateContentFilter(built.filter)
+            filterSignature = built.signature
+            print("Capture: display \(displayID) cleanup updated (\(built.summary))")
+        } catch {
+            print("Capture: couldn't update cleanup for display \(displayID): \(error.localizedDescription)")
+        }
+    }
+
     /// A freshly created virtual display can take a moment to be listed.
-    private static func waitForDisplay(_ id: CGDirectDisplayID) async throws -> SCDisplay {
+    private static func waitForDisplay(_ id: CGDirectDisplayID) async throws -> (SCDisplay, SCShareableContent) {
         for _ in 0..<40 {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
             if let display = content.displays.first(where: { $0.displayID == id }) {
-                return display
+                return (display, content)
             }
             try await Task.sleep(nanoseconds: 250_000_000)
         }
@@ -250,5 +279,64 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         onUnexpectedStop?(error)
+    }
+}
+
+// MARK: - Clean output
+
+/// Builds the capture filter that leaves system UI out of a display's output.
+///
+/// System UI is recognised by window layer, which macOS fixes per kind of window:
+/// the menu bar and its icons, open menus, the Dock, and the desktop (wallpaper and
+/// desktop icons) each sit on their own layer. Notification banners are new windows
+/// each time, so they're left out by app (Notification Center) instead, which also
+/// covers banners that appear between checks.
+enum CleanupFilter {
+    static let notificationCenter = "com.apple.notificationcenterui"
+    static let dock = "com.apple.dock"
+
+    static func make(display: SCDisplay, content: SCShareableContent, cleanup: OutputCleanup)
+        -> (filter: SCContentFilter, signature: String, summary: String) {
+        guard cleanup.isActive else {
+            return (SCContentFilter(display: display, excludingWindows: []), "none", "nothing hidden")
+        }
+
+        let menuLevel = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
+        let popUpLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let dockLevel = Int(CGWindowLevelForKey(.dockWindow))
+        let desktopIconLevel = Int(CGWindowLevelForKey(.desktopIconWindow))
+
+        let hidden = content.windows.filter { window in
+            guard window.frame.intersects(display.frame) else { return false }
+            let layer = window.windowLayer
+            let owner = window.owningApplication?.bundleIdentifier ?? ""
+            if cleanup.hideMenuBar, layer == menuLevel || layer == statusLevel || layer == popUpLevel { return true }
+            if cleanup.hideDock, owner == dock, layer == dockLevel { return true }
+            if cleanup.blackBackground, layer <= desktopIconLevel { return true }
+            if cleanup.hideNotifications, owner == notificationCenter { return true }
+            return false
+        }
+
+        var summary: [String] = []
+        if cleanup.hideMenuBar { summary.append("menu bar") }
+        if cleanup.hideDock { summary.append("Dock") }
+        if cleanup.hideNotifications { summary.append("notifications") }
+        if cleanup.blackBackground { summary.append("desktop") }
+        let hiddenIDs = hidden.map { String($0.windowID) }.sorted().joined(separator: ",")
+
+        if cleanup.hideNotifications {
+            // Include every app except Notification Center, minus the hidden windows. A
+            // banner that pops up later belongs to Notification Center, so it's never captured.
+            // Apps launched later are added on the next check (app launches trigger one).
+            let apps = content.applications.filter { $0.bundleIdentifier != notificationCenter }
+            let appIDs = apps.map { String($0.processID) }.sorted().joined(separator: ",")
+            return (SCContentFilter(display: display, including: apps, exceptingWindows: hidden),
+                    "apps:\(appIDs)|windows:\(hiddenIDs)",
+                    summary.joined(separator: ", ") + ", \(hidden.count) windows")
+        }
+        return (SCContentFilter(display: display, excludingWindows: hidden),
+                "windows:\(hiddenIDs)",
+                summary.joined(separator: ", ") + ", \(hidden.count) windows")
     }
 }

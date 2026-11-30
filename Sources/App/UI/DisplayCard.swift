@@ -47,6 +47,27 @@ struct DisplayCard: View {
                 }
 
                 Toggle("Show mouse cursor on output", isOn: cursorBinding)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Keep off the output")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+                        GridRow {
+                            Toggle("Menu bar", isOn: cleanupBinding(\.hideMenuBar))
+                                .help("The menu bar, its icons, and menus opened on this display")
+                            Toggle("Dock", isOn: cleanupBinding(\.hideDock))
+                        }
+                        GridRow {
+                            Toggle("Notifications", isOn: cleanupBinding(\.hideNotifications))
+                                .help("Banners, alerts and desktop widgets")
+                            Toggle("Desktop (black)", isOn: cleanupBinding(\.blackBackground))
+                                .help("Wallpaper and desktop icons. Only app windows show, on pure black")
+                        }
+                    }
+                    .toggleStyle(.checkbox)
+                }
+                .help("Only affects what goes out the DeckLink. Everything still shows on the Mac.")
+
                 Toggle("10-bit output", isOn: tenBitBinding)
                     .help("Converts to 10-bit YUV on the GPU for smoother gradients. Outputs fed by this display restart briefly when you change it.")
 
@@ -142,6 +163,13 @@ struct DisplayCard: View {
         Binding(
             get: { config.audioDelayMs },
             set: { value in router.updateDisplay(config.id) { $0.audioDelayMs = value } }
+        )
+    }
+
+    private func cleanupBinding(_ key: WritableKeyPath<OutputCleanup, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { config.cleanup[keyPath: key] },
+            set: { value in router.updateDisplay(config.id) { $0.cleanup[keyPath: key] = value } }
         )
     }
 
