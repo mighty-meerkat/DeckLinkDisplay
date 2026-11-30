@@ -8,6 +8,20 @@ enum Theme {
     static let corner: CGFloat = 4
 }
 
+extension Color {
+    init(hex: UInt32) {
+        self.init(red: Double((hex >> 16) & 0xFF) / 255,
+                  green: Double((hex >> 8) & 0xFF) / 255,
+                  blue: Double(hex & 0xFF) / 255)
+    }
+
+    /// A display's identification color.
+    static func display(_ index: Int) -> Color {
+        let colors = DisplayPalette.colors
+        return Color(hex: colors[((index % colors.count) + colors.count) % colors.count].hex)
+    }
+}
+
 struct SectionLabel: View {
     let text: String
     init(_ text: String) { self.text = text }

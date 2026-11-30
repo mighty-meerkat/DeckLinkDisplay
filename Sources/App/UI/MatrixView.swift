@@ -23,6 +23,10 @@ struct MatrixView: View {
                             .frame(minWidth: 170, alignment: .leading)
                         ForEach(displays) { display in
                             VStack(spacing: 2) {
+                                Rectangle()
+                                    .fill(Color.display(display.colorIndex))
+                                    .frame(height: 4)
+                                    .padding(.bottom, 2)
                                 Text(display.name)
                                     .font(.system(.callout, design: .monospaced).weight(.semibold))
                                     .lineLimit(1)

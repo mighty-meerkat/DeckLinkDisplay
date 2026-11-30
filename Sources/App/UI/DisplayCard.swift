@@ -7,6 +7,9 @@ struct DisplayCard: View {
 
     @State private var draftName: String
     @FocusState private var nameFocused: Bool
+    /// The name is plain text until clicked; only then is it a text field. That stops
+    /// macOS focusing it when the window opens, and makes it obvious when you're editing.
+    @State private var editingName = false
     @State private var confirmingDelete = false
 
     init(config: DisplayConfig) {
@@ -21,11 +24,30 @@ struct DisplayCard: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
                     Tally(color: Theme.onAir, lit: status.capturing)
-                    TextField("Display name", text: $draftName)
-                        .textFieldStyle(.plain)
-                        .font(.system(.headline, design: .monospaced))
-                        .focused($nameFocused)
-                        .onSubmit(commitName)
+                    ColorChip(index: config.colorIndex) { index in
+                        router.updateDisplay(config.id) { $0.colorIndex = index }
+                    }
+                    if editingName {
+                        TextField("Display name", text: $draftName)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(.headline, design: .monospaced))
+                            .focused($nameFocused)
+                            .onSubmit(commitName)
+                            .onExitCommand(perform: cancelRename)          // Esc
+                            .onAppear { nameFocused = true }
+                    } else {
+                        Button {
+                            draftName = config.name
+                            editingName = true
+                        } label: {
+                            Text(config.name)
+                                .font(.system(.headline, design: .monospaced))
+                                .lineLimit(1)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to rename")
+                    }
                     Spacer()
                     Button {
                         confirmingDelete = true
@@ -105,10 +127,10 @@ struct DisplayCard: View {
             }
         }
         .onChange(of: nameFocused) { _, focused in
-            if !focused { commitName() }
+            if !focused, editingName { commitName() }   // clicked elsewhere: keep the edit
         }
         .onChange(of: config.name) { _, name in
-            draftName = name
+            if !editingName { draftName = name }
         }
         .confirmationDialog("Remove \(config.name)?", isPresented: $confirmingDelete) {
             Button("Remove Display", role: .destructive) { router.removeDisplay(config.id) }
@@ -118,9 +140,15 @@ struct DisplayCard: View {
     }
 
     private func commitName() {
+        editingName = false
         let name = draftName.trimmingCharacters(in: .whitespaces)
-        guard !name.isEmpty else { draftName = config.name; return }
+        guard !name.isEmpty, name != config.name else { draftName = config.name; return }
         router.updateDisplay(config.id) { $0.name = name }   // re-creates the display under the new name
+    }
+
+    private func cancelRename() {
+        draftName = config.name
+        editingName = false
     }
 
     private var formatBinding: Binding<UInt32> {
@@ -198,5 +226,59 @@ struct DisplayCard: View {
         let feeds = router.state.routes.values.filter { $0 == config.id }.count
         parts.append(feeds == 0 ? "not routed" : "feeding \(feeds) output\(feeds == 1 ? "" : "s")")
         return parts.joined(separator: " · ")
+    }
+}
+
+/// The display's identification color. Click it for a popover of swatches.
+/// (A popover rather than a menu: macOS menus can't show colored swatches.)
+struct ColorChip: View {
+    let index: Int
+    let onPick: (Int) -> Void
+    @State private var showing = false
+
+    var body: some View {
+        Button {
+            showing.toggle()
+        } label: {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(Color.display(index))
+                .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.primary.opacity(0.25)))
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Identification color: \(DisplayPalette.name(index)). Click to change.")
+        .accessibilityLabel("Identification color: \(DisplayPalette.name(index))")
+        .popover(isPresented: $showing, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Identification color")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(32), spacing: 8), count: 4), spacing: 8) {
+                    ForEach(DisplayPalette.colors.indices, id: \.self) { i in
+                        Button {
+                            onPick(i)
+                            showing = false
+                        } label: {
+                            RoundedRectangle(cornerRadius: 4)
+                                .fill(Color.display(i))
+                                .frame(width: 32, height: 32)
+                                .overlay {
+                                    if i == index {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundStyle(.black.opacity(0.75))
+                                    }
+                                }
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help(DisplayPalette.colors[i].name)
+                        .accessibilityLabel(DisplayPalette.colors[i].name + (i == index ? ", selected" : ""))
+                    }
+                }
+            }
+            .padding(14)
+        }
     }
 }

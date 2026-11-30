@@ -20,6 +20,7 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
 - Embedded audio per display: off (default), all Mac audio, or one app. 48 kHz stereo on every output the display feeds, kept about 50 ms behind the picture plus an adjustable per-display audio delay. It's captured separately from the picture, so audio problems never affect video.
 - Optional 10-bit output per display: a GPU (Metal) shader converts each frame to 10-bit YUV (v210), with Rec.709/601 and field weave. Capture is 10-bit where macOS provides it.
 - Clean output per display: keep the menu bar, Dock, notifications and/or desktop (black background) off the DeckLink output while the Mac still shows them. Updates live as apps launch and quit, with no restart.
+- Identify outputs (⌘I): an ident overlay on every output with the display name, the outputs it feeds, format, bit depth, audio, a colored border and a frame clock. Each display has an identification color, shown on its card and router column too.
 - Genlock status per output: a REF badge (genlocked / reference present but not locked / no reference), the detected reference format, and a "genlocked" count in the header.
 - Sleep-safe. While anything is on air, the Mac's displays won't idle-sleep and the screen saver won't start (this can be turned off). Outputs pause cleanly on sleep and rebuild after wake. Late frames resync to the card's clock, and an output that stops advancing for 2 seconds restarts itself.
 
@@ -76,7 +77,7 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
 | `Sources/App/Engine/LoginItem.swift` | Launch at Login |
 | `Sources/App/Engine/StayAwake.swift` | Blocks display sleep while on air |
 | `Sources/App/Model/` | Format and saved-state types |
-| `Sources/App/UI/` | Router window, matrix, display cards, menu-bar menu |
+| `Sources/App/UI/` | Router window, matrix, display cards, menu-bar menu, identify overlay |
 | `Sources/Bridge/DLOutput.h/.mm` | DeckLink discovery, modes, scheduled playback, field weave, RGB→YUV |
 | `Sources/Resources/Assets.xcassets` | App icon and menu-bar icons |
 | `release.sh` | Builds Release and installs it in /Applications |

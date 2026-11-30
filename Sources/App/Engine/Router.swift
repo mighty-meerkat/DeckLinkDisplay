@@ -81,6 +81,13 @@ final class Router: ObservableObject {
     private var cleanupTask: Task<Void, Never>?
     private var cleanupTick = 0
 
+    /// Ident overlay on every output (display name, outputs, format, color, frame clock).
+    /// Always off at launch.
+    @Published var identifyOutputs = false {
+        didSet { updateOverlays() }
+    }
+    private let overlays = IdentifyOverlayController()
+
     /// macOS "Displays have separate Spaces". When on, every display gets its own menu
     /// bar and the Dock can move to any display, so they can briefly reach an output.
     @Published private(set) var separateSpacesOn = Router.readSeparateSpaces()
@@ -128,8 +135,9 @@ final class Router: ObservableObject {
         if state.displays.isEmpty {
             state.displays = [DisplayConfig(id: UUID(), name: "DeckLink Out 1",
                                             format: .hd1080p5994, showsCursor: true)]
-            save()
         }
+        assignMissingColors()
+        save()
 
         deviceObserver = NotificationCenter.default
             .publisher(for: .DLDevicesDidChange)   // DLDevicesDidChangeNotification
@@ -229,6 +237,7 @@ final class Router: ObservableObject {
         // Prefer 1080p59.94 from a connected card, so it carries the card's exact details.
         let format = availableFormats.first { $0.modeID == FormatSpec.hd1080p5994.modeID } ?? .hd1080p5994
         state.displays.append(DisplayConfig(id: UUID(), name: name, format: format, showsCursor: true))
+        assignMissingColors()
         commit()
     }
 
@@ -267,6 +276,41 @@ final class Router: ObservableObject {
         state.routes[outputID] = nil
         state.knownOutputs[outputID] = nil
         commit()
+    }
+
+    /// Gives every display without a color the first palette color nobody is using yet.
+    private func assignMissingColors() {
+        let count = DisplayPalette.colors.count
+        for index in state.displays.indices where !(0..<count).contains(state.displays[index].colorIndex) {
+            let used = Set(state.displays.map(\.colorIndex))
+            state.displays[index].colorIndex = (0..<count).first { !used.contains($0) } ?? (index % count)
+        }
+    }
+
+    private func updateOverlays() {
+        var infos: [OverlayInfo] = []
+        if identifyOutputs {
+            for config in state.displays {
+                guard let runtime = displayRuntimes[config.id] else { continue }
+                let outputs = outputRows
+                    .filter { state.routes[$0.id] == config.id }
+                    .map { $0.connected ? $0.name : "\($0.name) (offline)" }
+                var format = [config.format.name, config.tenBit ? "10-bit" : "8-bit"]
+                if config.audio.isEnabled { format.append("Audio: \(config.audio.title)") }
+                let hz = runtime.display.refreshRate
+                let hzText = hz.rounded() == hz ? "\(Int(hz)) Hz" : String(format: "%.2f Hz", hz)
+                infos.append(OverlayInfo(
+                    id: config.id,
+                    cgDisplayID: runtime.display.displayID,
+                    name: config.name,
+                    colorIndex: config.colorIndex,
+                    outputs: outputs,
+                    formatLine: format.joined(separator: " · "),
+                    displayLine: "Display \(runtime.display.displayID) · \(runtime.display.width)×\(runtime.display.height) @ \(hzText)",
+                    framesPerSecond: config.format.framesPerSecond))
+            }
+        }
+        overlays.sync(enabled: identifyOutputs, infos: infos)
     }
 
     private func commit() {
@@ -721,6 +765,7 @@ final class Router: ObservableObject {
         displayStatus = displays
 
         updateStayAwake()
+        updateOverlays()
         if stalled { setNeedsReconcile() }
 
         // Audio from an app that wasn't running yet: try again every 5 seconds.

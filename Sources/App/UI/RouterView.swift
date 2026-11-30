@@ -41,6 +41,13 @@ struct RouterView: View {
                     }
                 }
                 .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                // Clicking empty space ends any text editing (macOS doesn't do this by itself).
+                .background(
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { NSApp.keyWindow?.makeFirstResponder(nil) }
+                )
             }
             Divider()
             footer
@@ -60,6 +67,12 @@ struct RouterView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Toggle(isOn: $router.identifyOutputs) {
+                Label("Identify", systemImage: "rectangle.dashed.badge.record")
+            }
+            .toggleStyle(.button)
+            .keyboardShortcut("i", modifiers: .command)
+            .help("Show each display's name, outputs, format and color on its outputs (⌘I)")
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)

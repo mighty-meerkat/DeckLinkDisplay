@@ -26,6 +26,15 @@ enum AudioSource: Codable, Hashable {
     }
 }
 
+/// Identification colors for displays: on the card, the router column and the overlay.
+enum DisplayPalette {
+    static let colors: [(name: String, hex: UInt32)] = [
+        ("Blue", 0x3D8BFF), ("Orange", 0xFF9F1A), ("Green", 0x34C759), ("Purple", 0xAF52DE),
+        ("Yellow", 0xFFD60A), ("Cyan", 0x32D2E6), ("Pink", 0xFF4F9A), ("Red", 0xFF453A),
+    ]
+    static func name(_ index: Int) -> String { colors[((index % colors.count) + colors.count) % colors.count].name }
+}
+
 /// What to leave out of a display's output. The Mac still shows all of it.
 struct OutputCleanup: Codable, Hashable {
     var hideMenuBar = false        // menu bar, its icons, and menus opened from it
@@ -49,6 +58,8 @@ struct DisplayConfig: Codable, Identifiable, Hashable {
     var audioDelayMs: Int = 0
     /// System UI to keep off the output.
     var cleanup = OutputCleanup()
+    /// Index into DisplayPalette (-1 = not assigned yet; the router assigns one).
+    var colorIndex: Int = -1
 
     init(id: UUID, name: String, format: FormatSpec, showsCursor: Bool,
          audio: AudioSource = .off, tenBit: Bool = false, audioDelayMs: Int = 0) {
@@ -62,7 +73,7 @@ struct DisplayConfig: Codable, Identifiable, Hashable {
     }
 
     // Saves from before audio existed have no "audio" key; read them as audio off.
-    private enum CodingKeys: String, CodingKey { case id, name, format, showsCursor, audio, tenBit, audioDelayMs, cleanup }
+    private enum CodingKeys: String, CodingKey { case id, name, format, showsCursor, audio, tenBit, audioDelayMs, cleanup, colorIndex }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -74,6 +85,7 @@ struct DisplayConfig: Codable, Identifiable, Hashable {
         tenBit = (try? c.decodeIfPresent(Bool.self, forKey: .tenBit)) ?? false
         audioDelayMs = (try? c.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
         cleanup = (try? c.decodeIfPresent(OutputCleanup.self, forKey: .cleanup)) ?? OutputCleanup()
+        colorIndex = (try? c.decodeIfPresent(Int.self, forKey: .colorIndex)) ?? -1
     }
 
     /// Stable IDs handed to macOS so it remembers this display's arrangement,

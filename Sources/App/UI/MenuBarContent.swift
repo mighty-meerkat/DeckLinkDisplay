@@ -37,6 +37,9 @@ struct MenuBarContent: View {
 
         Divider()
 
+        Toggle("Identify Outputs", isOn: $router.identifyOutputs)
+            .keyboardShortcut("i")
+
         Button("Open Router…") {
             openWindow(id: "router")
             NSApp.activate(ignoringOtherApps: true)
