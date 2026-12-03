@@ -16,6 +16,13 @@ struct DeckLinkDisplayApp: App {
         }
         .defaultSize(width: 900, height: 660)
 
+        // ⌘, from the router window, the header's Settings button, or the menu-bar menu.
+        Settings {
+            SettingsView()
+                .environmentObject(router)
+                .environmentObject(loginItem)
+        }
+
         MenuBarExtra {
             MenuBarContent()
                 .environmentObject(router)

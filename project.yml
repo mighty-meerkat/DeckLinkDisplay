@@ -20,8 +20,8 @@ targets:
       path: Sources/Resources/Info.plist
       properties:
         CFBundleDisplayName: DeckLink Display
-        CFBundleShortVersionString: "0.12.0"
-        CFBundleVersion: "12"
+        CFBundleShortVersionString: "0.15.0"
+        CFBundleVersion: "15"
         LSMinimumSystemVersion: "14.0"
         NSHumanReadableCopyright: ""
         # Menu-bar app: no Dock icon. The router window opens at launch and from the menu.

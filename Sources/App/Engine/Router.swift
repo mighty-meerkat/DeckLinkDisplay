@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import CoreGraphics
 import Foundation
+import IOKit
 
 /// The whole app's state: saved displays and routes, live hardware, and a
 /// reconcile loop that makes reality match the saved state whenever anything
@@ -62,8 +63,24 @@ final class Router: ObservableObject {
             setNeedsReconcile()
         }
     }
-    /// No built-in panel or physical monitor is active (lid closed with nothing else attached).
+    /// The lid is shut and no external monitor is attached (MacBooks only; always
+    /// false on a Mac mini, Studio or iMac).
     @Published private(set) var noPhysicalScreens = false
+
+    /// Whether this Mac has a lid at all. Read once from the hardware: macOS only
+    /// reports a clamshell state on laptops.
+    let hasLid = Router.readClamshellState() != nil
+
+    /// The laptop lid's hardware state: true = closed, false = open, nil = no lid (desktop Mac).
+    static func readClamshellState() -> Bool? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        guard let value = IORegistryEntryCreateCFProperty(service, "AppleClamshellState" as CFString,
+                                                          kCFAllocatorDefault, 0)?.takeRetainedValue()
+        else { return nil }
+        return (value as? Bool) ?? (value as? NSNumber)?.boolValue
+    }
 
     /// Stand-in main display used by `.cleanOutputs` while the lid is closed.
     private var controlDisplay: VirtualDisplay?
@@ -480,9 +497,21 @@ final class Router: ObservableObject {
     /// The poll needs two readings in a row, because the display list can be briefly
     /// empty mid-change.
     private func checkPhysicalScreens(immediate: Bool = false) {
-        let none = VirtualDisplay.physicalDisplays().isEmpty
+        // Lid-closed handling only exists on laptops, and only for a lid that the
+        // hardware says is shut. It never runs on a desktop Mac. (It used to guess from
+        // "no screens in the display list", which is briefly true while macOS
+        // reconfigures, and that could loop on a Mac mini.)
+        guard hasLid else {
+            if noPhysicalScreens { noPhysicalScreens = false; setNeedsReconcile() }
+            return
+        }
+        let lidClosed = Router.readClamshellState() ?? false
+        let externalScreens = VirtualDisplay.physicalDisplays().filter { CGDisplayIsBuiltin($0) == 0 }
+        let none = lidClosed && externalScreens.isEmpty
         guard none != noPhysicalScreens else { screenCheckStreak = 0; return }
-        if !immediate {
+        // Going back to normal can be immediate; entering lid-closed mode always needs
+        // two readings in a row (about a second), so a passing blip can't trigger it.
+        if !immediate || none {
             screenCheckStreak += 1
             guard screenCheckStreak >= 2 else { return }
         }

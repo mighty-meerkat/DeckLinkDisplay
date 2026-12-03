@@ -46,14 +46,10 @@ struct MenuBarContent: View {
         }
         .keyboardShortcut("r")
 
-        Picker("When Lid Is Closed", selection: $router.lidClosedBehavior) {
-            ForEach(LidClosedBehavior.allCases) { behavior in
-                Text(behavior.title).tag(behavior)
-            }
+        OpenSettingsButton {
+            Text("Settings…")
         }
-        Toggle("Keep Mac Awake While On Air", isOn: $router.keepAwakeWhileOnAir)
-        Toggle("Launch at Login", isOn: Binding(get: { loginItem.isEnabled },
-                                                set: { loginItem.set($0) }))
+        .keyboardShortcut(",")
 
         Divider()
 
