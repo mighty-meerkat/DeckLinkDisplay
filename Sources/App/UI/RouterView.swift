@@ -5,6 +5,8 @@ import SwiftUI
 struct RouterView: View {
     @EnvironmentObject private var router: Router
     @EnvironmentObject private var loginItem: LoginItem
+    @AppStorage("displaysLayout") private var displaysLayoutRaw = DisplaysLayout.grid.rawValue
+    private var displaysLayout: DisplaysLayout { DisplaysLayout(rawValue: displaysLayoutRaw) ?? .grid }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -16,18 +18,41 @@ struct RouterView: View {
                     RouterSection()
 
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                        HStack(spacing: 12) {
                             SectionLabel("Virtual Displays")
                             Spacer()
+                            Picker("Display layout", selection: $displaysLayoutRaw) {
+                                ForEach(DisplaysLayout.allCases) { option in
+                                    Image(systemName: option.symbol)
+                                        .help("\(option.title) view")
+                                        .accessibilityLabel("\(option.title) view")
+                                        .tag(option.rawValue)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .fixedSize()
+                            .help("Show displays as a grid or a list")
                             Button {
                                 router.addDisplay()
                             } label: {
                                 Label("Add Display", systemImage: "plus")
                             }
                         }
-                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
-                            ForEach(router.state.displays) { config in
-                                DisplayCard(config: config)
+                        if displaysLayout == .list {
+                            Panel {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    ForEach(Array(router.state.displays.enumerated()), id: \.element.id) { index, config in
+                                        if index > 0 { Divider() }
+                                        DisplayCard(config: config, style: .row)
+                                    }
+                                }
+                            }
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
+                                ForEach(router.state.displays) { config in
+                                    DisplayCard(config: config)
+                                }
                             }
                         }
                     }

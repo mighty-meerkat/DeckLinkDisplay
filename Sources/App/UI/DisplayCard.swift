@@ -1,9 +1,20 @@
 import SwiftUI
 
-/// Settings for one virtual display.
+/// How the Virtual Displays section shows its displays. Remembered between launches.
+enum DisplaysLayout: String, CaseIterable, Identifiable {
+    case grid, list
+    var id: String { rawValue }
+    var title: String { self == .grid ? "Grid" : "List" }
+    var symbol: String { self == .grid ? "square.grid.2x2" : "list.bullet" }
+}
+
+/// Settings for one virtual display: a card (grid view) or a compact row (list view).
 struct DisplayCard: View {
+    enum Style { case card, row }
+
     @EnvironmentObject private var router: Router
     let config: DisplayConfig
+    var style: Style = .card
 
     @State private var draftName: String
     @FocusState private var nameFocused: Bool
@@ -12,61 +23,210 @@ struct DisplayCard: View {
     @State private var editingName = false
     @State private var confirmingDelete = false
 
-    init(config: DisplayConfig) {
+    init(config: DisplayConfig, style: Style = .card) {
         self.config = config
+        self.style = style
         _draftName = State(initialValue: config.name)
     }
 
     var body: some View {
         let status = router.displayStatus[config.id] ?? .init()
 
+        Group {
+            switch style {
+            case .card: cardContent(status)
+            case .row: rowContent(status)
+            }
+        }
+        .onChange(of: nameFocused) { _, focused in
+            if !focused, editingName { commitName() }   // clicked elsewhere: keep the edit
+        }
+        .onChange(of: config.name) { _, name in
+            if !editingName { draftName = name }
+        }
+        .confirmationDialog("Remove \(config.name)?", isPresented: $confirmingDelete) {
+            Button("Remove Display", role: .destructive) { router.removeDisplay(config.id) }
+        } message: {
+            Text("It disappears from System Settings and any outputs fed by it go idle.")
+        }
+    }
+
+    // MARK: Shared pieces
+
+    private func identity(_ status: Router.DisplayStatus) -> some View {
+        HStack(spacing: 8) {
+            Tally(color: Theme.onAir, lit: status.capturing)
+            ColorChip(index: config.colorIndex) { index in
+                router.updateDisplay(config.id) { $0.colorIndex = index }
+            }
+            nameView
+        }
+    }
+
+    @ViewBuilder
+    private var nameView: some View {
+        if editingName {
+            TextField("Display name", text: $draftName)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.headline, design: .monospaced))
+                .focused($nameFocused)
+                .onSubmit(commitName)
+                .onExitCommand(perform: cancelRename)          // Esc
+                .onAppear { nameFocused = true }
+        } else {
+            Button {
+                draftName = config.name
+                editingName = true
+            } label: {
+                Text(config.name)
+                    .font(.system(.headline, design: .monospaced))
+                    .lineLimit(1)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Click to rename")
+        }
+    }
+
+    private var deleteButton: some View {
+        Button {
+            confirmingDelete = true
+        } label: {
+            Image(systemName: "trash")
+        }
+        .buttonStyle(.borderless)
+        .help("Remove this display")
+        .accessibilityLabel("Remove \(config.name)")
+    }
+
+    private var formatPicker: some View {
+        Picker("Format", selection: formatBinding) {
+            ForEach(router.formatGroups) { group in
+                Section(group.name) {
+                    ForEach(group.formats, id: \.modeID) { format in
+                        Text(format.name).tag(format.modeID)
+                    }
+                }
+            }
+        }
+    }
+
+    private var audioPicker: some View {
+        Picker("Audio", selection: audioBinding) {
+            Text(AudioSource.off.title).tag(AudioSource.off.tag)
+            Text(AudioSource.system.title).tag(AudioSource.system.tag)
+            Section("Single app") {
+                ForEach(audioApps, id: \.tag) { source in
+                    Text(source.title).tag(source.tag)
+                }
+            }
+        }
+        .help("Embedded on every output this display feeds (48 kHz stereo)")
+    }
+
+    private var keepOffSummary: String {
+        var parts: [String] = []
+        if config.cleanup.hideMenuBar { parts.append("Menu bar") }
+        if config.cleanup.hideDock { parts.append("Dock") }
+        if config.cleanup.hideNotifications { parts.append("Notifications") }
+        if config.cleanup.blackBackground { parts.append("Desktop") }
+        return parts.isEmpty ? "Nothing" : parts.joined(separator: ", ")
+    }
+
+    /// A control with a small caption above it (list rows).
+    private func captioned<Content: View>(_ title: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title.uppercased())
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .kerning(1)
+                .foregroundStyle(.secondary)
+            content()
+        }
+    }
+
+    // MARK: List row
+
+    private func rowContent(_ status: Router.DisplayStatus) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                identity(status)
+                    .frame(minWidth: 200, maxWidth: 280, alignment: .leading)
+                Text(statusLine(status))
+                    .font(.caption)
+                    .foregroundStyle(status.error == nil ? Color.secondary : Theme.warning)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 8)
+                deleteButton
+            }
+            HStack(alignment: .bottom, spacing: 18) {
+                captioned("Format") {
+                    formatPicker
+                        .labelsHidden()
+                        .frame(width: 150)
+                }
+                .help("The video format sent to the DeckLink output")
+                captioned("Audio") {
+                    audioPicker
+                        .labelsHidden()
+                        .frame(width: 160)
+                }
+                captioned("Output") {
+                    HStack(spacing: 12) {
+                        Toggle("10-bit", isOn: tenBitBinding)
+                            .help("Converts to 10-bit YUV on the GPU for smoother gradients")
+                        Toggle("Cursor", isOn: cursorBinding)
+                            .help("Show the mouse cursor on the output")
+                    }
+                    .frame(height: 22)
+                }
+                captioned("Keep off the output") {
+                    Menu {
+                        Toggle("Menu bar", isOn: cleanupBinding(\.hideMenuBar))
+                        Toggle("Dock", isOn: cleanupBinding(\.hideDock))
+                        Toggle("Notifications", isOn: cleanupBinding(\.hideNotifications))
+                        Toggle("Desktop (black)", isOn: cleanupBinding(\.blackBackground))
+                    } label: {
+                        Text(keepOffSummary)
+                    }
+                    .fixedSize()
+                }
+                .help("Keep system UI off the output. Everything still shows on the Mac.")
+                Spacer(minLength: 0)
+            }
+            .toggleStyle(.checkbox)
+            .padding(.leading, 26)   // line up under the color chip
+
+            if config.audio.isEnabled {
+                HStack(spacing: 14) {
+                    Stepper(value: audioDelayBinding, in: 0...500, step: 10) {
+                        Text("Audio delay \(config.audioDelayMs) ms")
+                            .font(.system(.callout, design: .monospaced))
+                    }
+                    .fixedSize()
+                    Text(audioLine(status))
+                        .font(.caption)
+                        .foregroundStyle(status.audioError == nil ? Color.secondary : Theme.warning)
+                        .lineLimit(1)
+                }
+                .padding(.leading, 26)
+            }
+        }
+        .padding(.vertical, 10)
+    }
+
+    // MARK: Grid card
+
+    private func cardContent(_ status: Router.DisplayStatus) -> some View {
         Panel {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Tally(color: Theme.onAir, lit: status.capturing)
-                    ColorChip(index: config.colorIndex) { index in
-                        router.updateDisplay(config.id) { $0.colorIndex = index }
-                    }
-                    if editingName {
-                        TextField("Display name", text: $draftName)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(.headline, design: .monospaced))
-                            .focused($nameFocused)
-                            .onSubmit(commitName)
-                            .onExitCommand(perform: cancelRename)          // Esc
-                            .onAppear { nameFocused = true }
-                    } else {
-                        Button {
-                            draftName = config.name
-                            editingName = true
-                        } label: {
-                            Text(config.name)
-                                .font(.system(.headline, design: .monospaced))
-                                .lineLimit(1)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Click to rename")
-                    }
+                    identity(status)
                     Spacer()
-                    Button {
-                        confirmingDelete = true
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Remove this display")
+                    deleteButton
                 }
 
-                Picker("Format", selection: formatBinding) {
-                    ForEach(router.formatGroups) { group in
-                        Section(group.name) {
-                            ForEach(group.formats, id: \.modeID) { format in
-                                Text(format.name).tag(format.modeID)
-                            }
-                        }
-                    }
-                }
+                formatPicker
 
                 Toggle("Show mouse cursor on output", isOn: cursorBinding)
                 VStack(alignment: .leading, spacing: 6) {
@@ -93,16 +253,7 @@ struct DisplayCard: View {
                 Toggle("10-bit output", isOn: tenBitBinding)
                     .help("Converts to 10-bit YUV on the GPU for smoother gradients. Outputs fed by this display restart briefly when you change it.")
 
-                Picker("Audio", selection: audioBinding) {
-                    Text(AudioSource.off.title).tag(AudioSource.off.tag)
-                    Text(AudioSource.system.title).tag(AudioSource.system.tag)
-                    Section("Single app") {
-                        ForEach(audioApps, id: \.tag) { source in
-                            Text(source.title).tag(source.tag)
-                        }
-                    }
-                }
-                .help("Embedded on every output this display feeds (48 kHz stereo)")
+                audioPicker
 
                 if config.audio.isEnabled {
                     Stepper(value: audioDelayBinding, in: 0...500, step: 10) {
@@ -125,17 +276,6 @@ struct DisplayCard: View {
                     .foregroundStyle(status.error == nil ? Color.secondary : Theme.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-        .onChange(of: nameFocused) { _, focused in
-            if !focused, editingName { commitName() }   // clicked elsewhere: keep the edit
-        }
-        .onChange(of: config.name) { _, name in
-            if !editingName { draftName = name }
-        }
-        .confirmationDialog("Remove \(config.name)?", isPresented: $confirmingDelete) {
-            Button("Remove Display", role: .destructive) { router.removeDisplay(config.id) }
-        } message: {
-            Text("It disappears from System Settings and any outputs fed by it go idle.")
         }
     }
 
