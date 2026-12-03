@@ -125,6 +125,15 @@ struct RouterView: View {
             Banner(icon: "exclamationmark.triangle.fill",
                    message: "Blackmagic Desktop Video isn't installed. Displays work, but nothing can be routed.")
         }
+        if router.driverInstalled, router.driverTooOld {
+            Banner(icon: "exclamationmark.triangle.fill",
+                   message: "Desktop Video \(router.installedDriverVersion ?? "") is installed, but this build needs \(router.requiredDriverVersion) or newer. Cards won't appear until Desktop Video is updated.",
+                   buttonTitle: "Get Desktop Video") {
+                if let url = URL(string: "https://www.blackmagicdesign.com/support/family/capture-and-playback") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
         if router.needsScreenRecordingPermission {
             Banner(icon: "lock.fill",
                    message: "Allow Screen Recording for DeckLink Display, then quit and reopen it.",

@@ -27,8 +27,8 @@ CGVirtualDisplay  ──►  ScreenCaptureKit  ──►  DeckLink SDK (schedule
 
 ## Setup
 
-1. **Install Blackmagic Desktop Video 14.3 or later** (the driver), and check the device shows up in Desktop Video Setup.
-2. **Download the Desktop Video SDK** (14.3+) from Blackmagic's support page.
+1. **Install Blackmagic Desktop Video** (the driver), and check the device shows up in Desktop Video Setup.
+2. **Download the Desktop Video SDK 14.3** (or 14.4) from Blackmagic's support downloads. Build with the oldest SDK that has what the app needs (14.3): the app then runs on any Mac with that Desktop Video version **or newer**. Building with a newer SDK raises the minimum driver every Mac needs. The app shows the installed and required versions in Settings, and warns if a Mac's driver is too old.
    Copy everything in the SDK's `Mac/include/` folder into `ThirdParty/DeckLinkSDK/include/`.
    You need `DeckLinkAPI.h`, `DeckLinkAPIDispatch.cpp` and the other headers next to them.
 3. **Generate the Xcode project:**

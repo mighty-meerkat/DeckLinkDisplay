@@ -16,6 +16,7 @@
 
 #import "DLOutput.h"
 #include "DeckLinkAPI.h"
+#include "DeckLinkAPIVersion.h"   // BLACKMAGIC_DECKLINK_API_VERSION(_STRING): the SDK we build with
 #include <CoreFoundation/CFPlugInCOM.h>
 #include <Accelerate/Accelerate.h>
 #import <Metal/Metal.h>
@@ -178,9 +179,38 @@ private:
 
 - (NSArray<DLDevice *> *)devices { return [_devices copy]; }
 
+- (NSString *)requiredDriverVersion { return @(BLACKMAGIC_DECKLINK_API_VERSION_STRING); }
+
 - (void)start {
     if (_started) return;
     _started = YES;
+
+    // Which Desktop Video is installed, and is it new enough for the SDK we were built with?
+    // The version comes back as a number (0xMMmmpp00), the way Blackmagic's own samples read it.
+    int64_t version = 0;
+    IDeckLinkAPIInformation *info = CreateDeckLinkAPIInformationInstance();
+    if (info) {
+        if (info->GetInt(BMDDeckLinkAPIVersion, &version) != S_OK) version = 0;
+        info->Release();
+    }
+    if (version > 0) {
+        const int major = (int)((version >> 24) & 0xFF);
+        const int minor = (int)((version >> 16) & 0xFF);
+        const int point = (int)((version >> 8) & 0xFF);
+        _installedDriverVersion = point ? [NSString stringWithFormat:@"%d.%d.%d", major, minor, point]
+                                        : [NSString stringWithFormat:@"%d.%d", major, minor];
+        _driverTooOld = version < (int64_t)BLACKMAGIC_DECKLINK_API_VERSION;
+    } else {
+        // Fallback: the installed framework's own version.
+        NSBundle *framework = [NSBundle bundleWithPath:@"/Library/Frameworks/DeckLinkAPI.framework"];
+        NSString *bundleVersion = framework.infoDictionary[@"CFBundleShortVersionString"]
+                                  ?: framework.infoDictionary[@"CFBundleVersion"];
+        if (bundleVersion.length) _installedDriverVersion = bundleVersion;
+    }
+    NSLog(@"DLOutput: Desktop Video %@ installed (API 0x%08llX); this build needs %@ or newer%@",
+          _installedDriverVersion ?: @"(unknown)", (unsigned long long)version, self.requiredDriverVersion,
+          _driverTooOld ? @" (TOO OLD)" : @"");
+
     _discovery = CreateDeckLinkDiscoveryInstance();
     if (!_discovery) {
         _driverInstalled = NO;

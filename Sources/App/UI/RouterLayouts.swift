@@ -288,12 +288,12 @@ struct FlowRouterView: View {
             }
             .overlayPreferenceValue(PortKey.self) { anchors in
                 GeometryReader { proxy in
+                    // Cables (not clickable).
                     ForEach(rows) { row in
                         if let displayID = router.source(for: row.id),
                            let display = displays.first(where: { $0.id == displayID }),
                            let from = anchors["d-\(displayID)"], let to = anchors["o-\(row.id)"] {
                             let a = proxy[from], b = proxy[to]
-                            let color = Color.display(display.colorIndex)
                             let live = router.outputStatus[row.id]?.phase == .onAir
                             Path { path in
                                 path.move(to: a)
@@ -301,19 +301,72 @@ struct FlowRouterView: View {
                                               control1: CGPoint(x: a.x + (b.x - a.x) * 0.5, y: a.y),
                                               control2: CGPoint(x: b.x - (b.x - a.x) * 0.5, y: b.y))
                             }
-                            .stroke(color, style: StrokeStyle(lineWidth: 3, lineCap: .round,
-                                                              dash: live ? [] : [6, 5]))
-                            Circle().fill(color).frame(width: 9, height: 9).position(a)
-                            Circle().fill(color).frame(width: 9, height: 9).position(b)
+                            .stroke(Color.display(display.colorIndex),
+                                    style: StrokeStyle(lineWidth: 3, lineCap: .round, dash: live ? [] : [6, 5]))
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    // Output-end dots: disconnect that one output.
+                    ForEach(rows) { row in
+                        if let displayID = router.source(for: row.id),
+                           let display = displays.first(where: { $0.id == displayID }),
+                           let to = anchors["o-\(row.id)"] {
+                            PortButton(color: Color.display(display.colorIndex),
+                                       help: "Disconnect \(row.name)") {
+                                router.setRoute(outputID: row.id, displayID: nil)
+                            }
+                            .position(proxy[to])
+                        }
+                    }
+                    // Display-end dots: disconnect the display from everything it feeds.
+                    ForEach(displays) { display in
+                        let feeds = rows.filter { router.source(for: $0.id) == display.id }
+                        if !feeds.isEmpty, let from = anchors["d-\(display.id)"] {
+                            PortButton(color: Color.display(display.colorIndex),
+                                       help: feeds.count == 1
+                                           ? "Disconnect \(display.name) from \(feeds[0].name)"
+                                           : "Disconnect \(display.name) from all \(feeds.count) outputs") {
+                                router.clearRoutes(forDisplay: display.id)
+                            }
+                            .position(proxy[from])
                         }
                     }
                 }
-                .allowsHitTesting(false)
             }
-            Text("Drag a display onto an output to route it, or use an output's Source menu (or right-click it).")
+            Text("Drag a display onto an output to connect it. Click a cable's dot to disconnect: the dot on an output disconnects that output, the dot on a display disconnects everything it feeds.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// A cable's end dot. Grows and shows ✕ on hover; click to disconnect.
+private struct PortButton: View {
+    let color: Color
+    let help: String
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(color)
+                    .frame(width: hovering ? 18 : 10, height: hovering ? 18 : 10)
+                if hovering {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .heavy))
+                        .foregroundStyle(.black)
+                }
+            }
+            .frame(width: 26, height: 26)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: hovering)
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
 

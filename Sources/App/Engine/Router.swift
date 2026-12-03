@@ -44,6 +44,9 @@ final class Router: ObservableObject {
     @Published private(set) var state: RouterState
     @Published private(set) var devices: [DLDevice] = []
     @Published private(set) var driverInstalled = true
+    @Published private(set) var driverTooOld = false
+    @Published private(set) var installedDriverVersion: String?
+    let requiredDriverVersion = DLDeviceManager.shared.requiredDriverVersion
     @Published private(set) var needsScreenRecordingPermission = false
     @Published private(set) var outputStatus: [UInt64: OutputStatus] = [:]
     @Published private(set) var displayStatus: [UUID: DisplayStatus] = [:]
@@ -161,6 +164,12 @@ final class Router: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.devicesChanged() }
         DLDeviceManager.shared.start()
+        // The driver version is known as soon as start() returns. Read it now: the
+        // device-change notification only comes when a card is found or removed, so with
+        // no card connected the version would otherwise never show.
+        driverInstalled = DLDeviceManager.shared.driverInstalled
+        driverTooOld = DLDeviceManager.shared.driverTooOld
+        installedDriverVersion = DLDeviceManager.shared.installedDriverVersion
 
         observePower()
         reconfiguration.onBegin = { [weak self] in
@@ -283,6 +292,13 @@ final class Router: ObservableObject {
         commit()
     }
 
+    /// Disconnects a display from every output it feeds.
+    func clearRoutes(forDisplay displayID: UUID) {
+        let before = state.routes.count
+        state.routes = state.routes.filter { $0.value != displayID }
+        if state.routes.count != before { commit() }
+    }
+
     func setRoute(outputID: UInt64, displayID: UUID?) {
         guard state.routes[outputID] != displayID else { return }
         state.routes[outputID] = displayID
@@ -343,6 +359,8 @@ final class Router: ObservableObject {
         let manager = DLDeviceManager.shared
         devices = manager.devices
         driverInstalled = manager.driverInstalled
+        driverTooOld = manager.driverTooOld
+        installedDriverVersion = manager.installedDriverVersion
         for device in devices where state.knownOutputs[device.deviceID] != device.name {
             state.knownOutputs[device.deviceID] = device.name
         }

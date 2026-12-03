@@ -30,6 +30,14 @@ extern NSNotificationName const DLDevicesDidChangeNotification;
 @property (nonatomic, readonly) NSArray<DLDevice *> *devices;
 /// NO if Blackmagic Desktop Video isn't installed.
 @property (nonatomic, readonly) BOOL driverInstalled;
+/// Installed Desktop Video version, e.g. "16.6". nil if not installed or unknown.
+@property (nonatomic, readonly, copy, nullable) NSString *installedDriverVersion;
+/// Oldest Desktop Video this build works with: the version of the SDK headers it was
+/// built with, e.g. "14.3". Newer drivers support older SDKs, not the other way round.
+@property (nonatomic, readonly, copy) NSString *requiredDriverVersion;
+/// YES when the installed Desktop Video is older than requiredDriverVersion. Cards are then
+/// found but their outputs can't be opened, so they don't appear.
+@property (nonatomic, readonly) BOOL driverTooOld;
 /// Starts discovery. Existing devices arrive (asynchronously) right after.
 - (void)start;
 @end

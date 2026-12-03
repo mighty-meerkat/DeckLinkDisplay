@@ -43,6 +43,25 @@ struct SettingsView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
+                SectionLabel("Blackmagic Desktop Video")
+                Panel {
+                    Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 6) {
+                        GridRow {
+                            Text("Installed").foregroundStyle(.secondary)
+                            Text(router.driverInstalled ? (router.installedDriverVersion ?? "unknown") : "not installed")
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(router.driverTooOld || !router.driverInstalled ? Theme.warning : Color.primary)
+                        }
+                        GridRow {
+                            Text("This build needs").foregroundStyle(.secondary)
+                            Text("\(router.requiredDriverVersion) or newer")
+                                .font(.system(.body, design: .monospaced))
+                        }
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
                 SectionLabel("Power and startup")
                 Panel {
                     VStack(alignment: .leading, spacing: 10) {
