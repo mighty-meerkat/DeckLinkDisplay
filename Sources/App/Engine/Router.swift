@@ -450,6 +450,7 @@ final class Router: ObservableObject {
 
     private func displaysDidReconfigure() {
         lastReconfiguration = Date()
+        handBackMainIfLidOpened()
         scheduleSettle()
         scheduleCleanupRefresh()
     }
@@ -495,7 +496,7 @@ final class Router: ObservableObject {
     private var isSettled: Bool {
         guard !reconciling, !reconcileAgain,
               Date().timeIntervalSince(lastReconfiguration) > 0.3 else { return false }
-        if noPhysicalScreens, lidClosedBehavior == .cleanOutputs {
+        if wantsControlDisplay {
             guard let control = controlDisplay else { return false }
             return CGMainDisplayID() == control.displayID
         }
@@ -539,9 +540,40 @@ final class Router: ObservableObject {
         setNeedsReconcile()
     }
 
+    /// Anything actually going out a DeckLink right now.
+    private var anyOutputRunning: Bool {
+        outputRuntimes.values.contains { $0.output.isRunning }
+    }
+
+    /// The hidden control display is only worth having when the lid is shut in clean
+    /// mode AND something is on air. With nothing going out there's nothing to keep
+    /// clean, and leaving macOS alone means the lock screen comes back instantly.
+    private var wantsControlDisplay: Bool {
+        noPhysicalScreens && lidClosedBehavior == .cleanOutputs && anyOutputRunning
+    }
+
+    /// Fast path for opening the lid: the moment the built-in screen is back, make it
+    /// the main display again (so the lock screen appears on it right away) instead of
+    /// waiting for the poll, the reconcile and the control display to go away.
+    private func handBackMainIfLidOpened() {
+        guard hasLid, controlDisplay != nil || noPhysicalScreens,
+              Router.readClamshellState() == false,
+              let builtin = VirtualDisplay.physicalDisplays().first(where: { CGDisplayIsBuiltin($0) != 0 })
+        else { return }
+        if CGMainDisplayID() != builtin {
+            VirtualDisplay.makeMain(builtin)
+            print("Router: lid open, built-in screen is main again")
+        }
+        if noPhysicalScreens {
+            noPhysicalScreens = false
+            screenCheckStreak = 0
+            setNeedsReconcile()
+        }
+    }
+
     /// Creates/removes the control display and keeps the main display off the outputs.
     private func updateLidHandling() async {
-        let wantsControl = noPhysicalScreens && lidClosedBehavior == .cleanOutputs
+        let wantsControl = wantsControlDisplay
         if wantsControl, controlDisplay == nil {
             do {
                 controlDisplay = try VirtualDisplay(name: "DeckLink Display Control",
@@ -553,13 +585,15 @@ final class Router: ObservableObject {
             }
         } else if !wantsControl, let control = controlDisplay {
             let id = control.displayID
-            controlDisplay = nil
-            await VirtualDisplay.waitUntilOffline(id)
-            // Lid open again: put the main display back on a real screen.
+            // Put the main display back on a real screen FIRST, then remove the control
+            // display, so macOS never has to pick a new main display on its own.
             if let physical = VirtualDisplay.physicalDisplays().first(where: { CGDisplayIsBuiltin($0) != 0 })
-                ?? VirtualDisplay.physicalDisplays().first {
+                ?? VirtualDisplay.physicalDisplays().first,
+               CGMainDisplayID() != physical {
                 VirtualDisplay.makeMain(physical)
             }
+            controlDisplay = nil
+            await VirtualDisplay.waitUntilOffline(id)
         }
         if wantsControl, let control = controlDisplay {
             VirtualDisplay.makeMain(control.displayID)
@@ -744,6 +778,12 @@ final class Router: ObservableObject {
 
     private func publishStatus() {
         checkPhysicalScreens()
+        // Lid shut in clean mode and an output started or stopped: add or drop the
+        // control display to match.
+        if noPhysicalScreens, lidClosedBehavior == .cleanOutputs,
+           (controlDisplay != nil) != anyOutputRunning {
+            setNeedsReconcile()
+        }
         // Clean output backup check, in case something appeared without an event:
         // every 2 s while the menu bar or Dock is being hidden, else every 5 s.
         // Also re-reads the separate-Spaces setting.
