@@ -146,6 +146,13 @@ struct RouterView: View {
 
     @ViewBuilder
     private var banners: some View {
+        if router.realScreenLost {
+            Banner(icon: "display.trianglebadge.exclamationmark",
+                   message: "The Mac's real screen is gone (usually a monitor picked in Screen Mirroring). Fix it from Control Center → Screen Mirroring, or replug the monitor. Don't delete displays until it's back.",
+                   buttonTitle: router.screenLostWarningHidden ? nil : "Hide warning on outputs") {
+                router.hideScreenLostWarning()
+            }
+        }
         if !router.driverInstalled {
             Banner(icon: "exclamationmark.triangle.fill",
                    message: "Blackmagic Desktop Video isn't installed. Displays work, but nothing can be routed.")

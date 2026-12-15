@@ -37,6 +37,11 @@ struct MenuBarContent: View {
 
         Divider()
 
+        if router.realScreenLost {
+            Text("⚠︎ Real screen lost — see Control Center → Screen Mirroring")
+            Divider()
+        }
+
         Toggle("Identify Outputs", isOn: $router.identifyOutputs)
             .keyboardShortcut("i")
 

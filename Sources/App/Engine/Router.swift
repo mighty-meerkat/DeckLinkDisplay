@@ -3,6 +3,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import IOKit
+import os
 
 /// The whole app's state: saved displays and routes, live hardware, and a
 /// reconcile loop that makes reality match the saved state whenever anything
@@ -118,6 +119,73 @@ final class Router: ObservableObject {
         // "spans-displays" = true means separate Spaces is OFF. Missing = macOS default (on).
         let spans = CFPreferencesCopyAppValue("spans-displays" as CFString, domain) as? Bool ?? false
         return !spans
+    }
+
+    // MARK: Real screen lost
+
+    /// The Mac's real screen(s) vanished and a virtual display is all that's left (usually
+    /// a monitor picked in Screen Mirroring). Warns on the outputs until it's back.
+    @Published private(set) var realScreenLost = false
+    /// The person hid the warning; it stays hidden until the screen comes back.
+    @Published private(set) var screenLostWarningHidden = false
+    private var sawRealScreen = !VirtualDisplay.physicalDisplays().isEmpty
+    private var screenLostStreak = 0
+    private let screenLostWarning = ScreenLostWarningController()
+    private var lastMainDisplay: CGDirectDisplayID = CGMainDisplayID()
+    private let log = Logger(subsystem: "com.jo.DeckLinkDisplay", category: "displays")
+
+    func hideScreenLostWarning() {
+        screenLostWarningHidden = true
+        updateScreenLostWarning()
+    }
+
+    /// Needs two readings in a row (about a second), so a screen briefly missing while
+    /// macOS rearranges displays doesn't trigger it.
+    private func checkRealScreen() {
+        let physical = VirtualDisplay.physicalDisplays()
+        if !physical.isEmpty { sawRealScreen = true }
+        let lidShut = hasLid && (Router.readClamshellState() ?? false)   // laptop lid has its own handling
+        let lost = sawRealScreen && physical.isEmpty && !lidShut && !displayRuntimes.isEmpty
+        guard lost != realScreenLost else { screenLostStreak = 0; return }
+        screenLostStreak += 1
+        guard screenLostStreak >= 2 else { return }
+        screenLostStreak = 0
+        realScreenLost = lost
+        if lost {
+            log.error("Real screen lost: only virtual displays are left; main display is \(CGMainDisplayID(), privacy: .public)")
+            print("Router: real screen lost, warning on outputs")
+        } else {
+            screenLostWarningHidden = false
+            log.notice("Real screen is back")
+            print("Router: real screen is back")
+        }
+        updateScreenLostWarning()
+        setNeedsReconcile()   // show / re-hide menu bar, Dock and pointer on the outputs
+    }
+
+    private func updateScreenLostWarning() {
+        screenLostWarning.sync(show: realScreenLost && !screenLostWarningHidden,
+                               displays: displayRuntimes.values.map { $0.display.displayID },
+                               onHide: { [weak self] in self?.hideScreenLostWarning() })
+    }
+
+    /// While the real screen is lost the outputs are the only screen anyone can see, so
+    /// the menu bar, Dock and pointer must be visible on them.
+    private func effectiveCleanup(_ cleanup: OutputCleanup) -> OutputCleanup {
+        guard realScreenLost else { return cleanup }
+        var visible = cleanup
+        visible.hideMenuBar = false
+        visible.hideDock = false
+        return visible
+    }
+
+    /// Records main-display changes in the macOS log, so they can be traced afterwards.
+    private func logMainDisplayChange() {
+        let main = CGMainDisplayID()
+        guard main != lastMainDisplay else { return }
+        let virtual = CGDisplayVendorNumber(main) == VirtualDisplay.vendorID
+        log.notice("Main display changed \(self.lastMainDisplay, privacy: .public) -> \(main, privacy: .public) (\(virtual ? "virtual" : "real", privacy: .public))")
+        lastMainDisplay = main
     }
 
     /// Whether any display is trying to hide the menu bar or Dock.
@@ -450,6 +518,7 @@ final class Router: ObservableObject {
 
     private func displaysDidReconfigure() {
         lastReconfiguration = Date()
+        logMainDisplayChange()
         handBackMainIfLidOpened()
         scheduleSettle()
         scheduleCleanupRefresh()
@@ -466,7 +535,7 @@ final class Router: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
                 for display in self.displayRuntimes.values {
-                    await display.refreshCleanup()
+                    await display.refreshCleanup(self.effectiveCleanup(display.config.cleanup))
                 }
             }
         }
@@ -716,7 +785,7 @@ final class Router: ObservableObject {
             }
         }
         for (id, display) in displayRuntimes {
-            let showsCursor = configs[id]?.showsCursor ?? true
+            let showsCursor = (configs[id]?.showsCursor ?? true) || realScreenLost
             if display.fanout.isEmpty {
                 await display.stopCapture()
                 await display.stopAudio()
@@ -727,7 +796,7 @@ final class Router: ObservableObject {
             do {
                 try await display.startCapture(showsCursor: showsCursor,
                                                tenBit: configs[id]?.tenBit ?? false,
-                                               cleanup: configs[id]?.cleanup ?? OutputCleanup())
+                                               cleanup: effectiveCleanup(configs[id]?.cleanup ?? OutputCleanup()))
                 if displayErrors[id]?.hasPrefix("Capture") == true { displayErrors[id] = nil }
             } catch {
                 displayErrors[id] = "Capture failed: \(error.localizedDescription)"
@@ -778,6 +847,8 @@ final class Router: ObservableObject {
 
     private func publishStatus() {
         checkPhysicalScreens()
+        checkRealScreen()
+        if realScreenLost { updateScreenLostWarning() }   // follows displays being re-created
         // Lid shut in clean mode and an output started or stopped: add or drop the
         // control display to match.
         if noPhysicalScreens, lidClosedBehavior == .cleanOutputs,

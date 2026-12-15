@@ -176,9 +176,9 @@ final class DisplayRuntime {
     }
 
     /// Re-check which system windows to leave out (new menu-bar icons, launched apps…).
-    func refreshCleanup() async {
-        guard let capture, config.cleanup.isActive else { return }
-        await capture.applyCleanup(config.cleanup)
+    func refreshCleanup(_ cleanup: OutputCleanup) async {
+        guard let capture, cleanup.isActive else { return }
+        await capture.applyCleanup(cleanup)
     }
 
     func stopCapture() async {
